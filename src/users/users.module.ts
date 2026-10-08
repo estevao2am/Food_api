@@ -4,11 +4,14 @@ import { JwtModule, JwtModuleOptions } from '@nestjs/jwt';
 
 import { UsersController } from './users.controller';
 import { UsersService } from './users.service';
+import { AuthTokensService } from './auth-tokens.service';
 import { MailModule } from 'src/config/mail/mail.module';
+import { VerificationModule } from '../verification/verification.module';
 
 @Module({
   imports: [
     MailModule,
+    VerificationModule,
     JwtModule.registerAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
@@ -25,6 +28,7 @@ import { MailModule } from 'src/config/mail/mail.module';
     }),
   ],
   controllers: [UsersController],
-  providers: [UsersService],
+  providers: [UsersService, AuthTokensService],
+  exports: [AuthTokensService],
 })
 export class UsersModule {}

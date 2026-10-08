@@ -1,25 +1,39 @@
 import {
   Injectable,
+  Logger,
   NotFoundException,
   UnauthorizedException,
   BadRequestException,
 } from '@nestjs/common';
 
-import { CreateUserDto, LoginUserDto, UpdateUserDto } from './dto/user';
+import {
+  CreateUserDto,
+  ForgotPasswordDto,
+  LoginUserDto,
+  ResetPasswordDto,
+  UpdateUserDto,
+} from './dto/user';
 
 import { PrismaService } from '../prisma/prisma.service';
 
 import * as bcrypt from 'bcrypt';
-import { JwtService } from '@nestjs/jwt';
+import { VerificationPurpose } from '@prisma/client';
 import { MailService } from '../config/mail/MailService';
 import { Readable } from 'stream';
 import cloudinary from '../config/cloudinary ';
+import { AuthTokensService } from './auth-tokens.service';
+import { VerificationService } from '../verification/verification.service';
+import { errorBody } from '../common/http-error';
+import { normalizeEmail } from '../common/validators';
 
 @Injectable()
 export class UsersService {
+  private readonly logger = new Logger(UsersService.name);
+
   constructor(
     private readonly prismaService: PrismaService,
-    private readonly jwtService: JwtService,
+    private readonly authTokens: AuthTokensService,
+    private readonly verification: VerificationService,
     private readonly mailService: MailService,
   ) {}
 
@@ -53,32 +67,104 @@ export class UsersService {
   }
 
   async loginUser(data: LoginUserDto) {
-    const user = await this.prismaService.user.findUnique({
+    const user = await this.prismaService.user.findFirst({
       where: {
-        email: data.email,
+        email: { equals: data.email.trim(), mode: 'insensitive' },
       },
     });
 
     if (!user) {
-      throw new UnauthorizedException('Invalid credentials');
+      throw new UnauthorizedException(
+        errorBody('invalid_credentials', 'Email ou password incorretos.'),
+      );
     }
 
     const isPasswordValid = await bcrypt.compare(data.password, user.password);
 
     if (!isPasswordValid) {
-      throw new UnauthorizedException('Invalid credentials');
+      throw new UnauthorizedException(
+        errorBody('invalid_credentials', 'Email ou password incorretos.'),
+      );
     }
 
-    const accessToken = await this.jwtService.signAsync({
-      sub: user.id,
-    });
+    const tokens = await this.authTokens.issue(user.id);
 
     const { password, ...userWithoutPassword } = user;
 
     return {
-      access_token: accessToken,
+      ...tokens,
       user: userWithoutPassword,
     };
+  }
+
+  async refreshSession(refreshToken: string) {
+    return this.authTokens.rotate(refreshToken);
+  }
+
+  async logout(refreshToken: string) {
+    await this.authTokens.revoke(refreshToken);
+  }
+
+  /**
+   * Envia um código por email. Responde sempre da mesma forma, exista ou não a conta,
+   * para não revelar que emails estão registados.
+   */
+  async requestPasswordReset({ email }: ForgotPasswordDto) {
+    const user = await this.prismaService.user.findFirst({
+      where: { email: { equals: email.trim(), mode: 'insensitive' } },
+      select: { email: true, first_name: true },
+    });
+
+    if (user) {
+      const code = await this.verification.create(
+        VerificationPurpose.PASSWORD_RESET,
+        normalizeEmail(user.email),
+      );
+
+      try {
+        await this.mailService.sendPasswordResetCode(
+          user.email,
+          user.first_name,
+          code,
+          VerificationService.CODE_TTL_SECONDS / 60,
+        );
+      } catch (error) {
+        this.logger.error('Falha ao enviar o código de recuperação', error);
+      }
+    }
+
+    return {
+      message: 'Se existir uma conta com este email, enviámos um código.',
+    };
+  }
+
+  async resetPassword({ email, code, password }: ResetPasswordDto) {
+    const user = await this.prismaService.user.findFirst({
+      where: { email: { equals: email.trim(), mode: 'insensitive' } },
+      select: { id: true, email: true },
+    });
+
+    if (!user) {
+      throw new BadRequestException(
+        errorBody('invalid_code', 'Código inválido ou expirado.'),
+      );
+    }
+
+    await this.verification.consume(
+      VerificationPurpose.PASSWORD_RESET,
+      normalizeEmail(user.email),
+      code,
+    );
+
+    await this.prismaService.user.update({
+      where: { id: user.id },
+      data: { password: await bcrypt.hash(password, 10) },
+    });
+
+    // Quem tinha a password antiga deixa de ter sessão ativa
+    await this.authTokens.revokeAll(user.id);
+
+    return { message: 'Password alterada.' };
   }
 
   async findById(id: string) {
@@ -127,6 +213,7 @@ export class UsersService {
         id,
       },
       data,
+      omit: { password: true },
     });
   }
 
@@ -175,6 +262,7 @@ export class UsersService {
         data: {
           avatar_url: cloudinaryUpload.secure_url,
         },
+        omit: { password: true },
       });
     } catch (error) {
       const errorMessage =

@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
   Param,
   Patch,
   Post,
@@ -10,7 +11,14 @@ import {
   UploadedFile,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { CreateUserDto, LoginUserDto, UpdateUserDto } from './dto/user';
+import {
+  CreateUserDto,
+  ForgotPasswordDto,
+  LoginUserDto,
+  RefreshTokenDto,
+  ResetPasswordDto,
+  UpdateUserDto,
+} from './dto/user';
 import { UsersService } from './users.service';
 import { AuthGuard } from './auth.guard';
 import { CurrentUser } from './decorator/current-user.decorator';
@@ -28,6 +36,33 @@ export class UsersController {
   @Post('/login')
   async loginUser(@Body() body: LoginUserDto) {
     return await this.usersServices.loginUser(body);
+  }
+
+  /**
+   * Troca um refresh token por um par novo (o antigo deixa de servir)
+   */
+  @Post('/refresh')
+  @HttpCode(200)
+  async refresh(@Body() body: RefreshTokenDto) {
+    return await this.usersServices.refreshSession(body.refresh_token);
+  }
+
+  @Post('/logout')
+  @HttpCode(204)
+  async logout(@Body() body: RefreshTokenDto) {
+    await this.usersServices.logout(body.refresh_token);
+  }
+
+  @Post('/password/forgot')
+  @HttpCode(200)
+  async forgotPassword(@Body() body: ForgotPasswordDto) {
+    return await this.usersServices.requestPasswordReset(body);
+  }
+
+  @Post('/password/reset')
+  @HttpCode(200)
+  async resetPassword(@Body() body: ResetPasswordDto) {
+    return await this.usersServices.resetPassword(body);
   }
 
   // Endpoint to get the current authenticated user's information

@@ -7,6 +7,8 @@ import {
 
 import { PrismaService } from '../prisma/prisma.service';
 import { OrderStatus } from '@prisma/client';
+import { CheckoutDto } from './dto/order';
+import { deliveryFeeCents } from './delivery-fee';
 
 @Injectable()
 export class OrderService {
@@ -193,6 +195,56 @@ export class OrderService {
     });
   }
 
+  // ============================================
+  // CHECKOUT: MORADA E TAXA DE ENTREGA
+  // ============================================
+
+  /**
+   * Fecha o carrinho com a morada de entrega. O pedido fica PENDING até a loja confirmar;
+   * depois de CONFIRMED aparece aos estafetas.
+   */
+  async checkout(userId: string, data: CheckoutDto) {
+    const cart = await this.prismaService.order.findFirst({
+      where: {
+        user_id: userId,
+        status: OrderStatus.CART,
+      },
+      include: { order_stores: { select: { id: true } } },
+    });
+
+    if (!cart) {
+      throw new NotFoundException('Você não possui um carrinho ativo');
+    }
+
+    if (cart.order_stores.length === 0) {
+      throw new BadRequestException('O carrinho está vazio');
+    }
+
+    return this.prismaService.order.update({
+      where: { id: cart.id },
+      data: {
+        status: OrderStatus.PENDING,
+        delivery_address: data.delivery_address.trim(),
+        delivery_latitude: data.delivery_latitude,
+        delivery_longitude: data.delivery_longitude,
+        delivery_instructions: data.delivery_instructions?.trim() || null,
+        delivery_fee_cents: deliveryFeeCents(cart.order_stores.length),
+      },
+      include: {
+        order_stores: {
+          include: {
+            store: true,
+            items: {
+              include: {
+                product: true,
+              },
+            },
+          },
+        },
+      },
+    });
+  }
+
   async getAllOrders(page = 1) {
     const limit = 10;
     const skip = (page - 1) * limit;
@@ -203,7 +255,7 @@ export class OrderService {
         take: limit,
         orderBy: { created_at: 'desc' },
         include: {
-          user: true,
+          user: { omit: { password: true } },
           order_stores: {
             include: {
               store: true,
@@ -265,7 +317,7 @@ export class OrderService {
     const order = await this.prismaService.order.findUnique({
       where: { id },
       include: {
-        user: true,
+        user: { omit: { password: true } },
         order_stores: {
           include: {
             store: true,

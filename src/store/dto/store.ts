@@ -1,4 +1,11 @@
-import { IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { Type } from 'class-transformer';
+import {
+  IsLatitude,
+  IsLongitude,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+} from 'class-validator';
 
 export class CreateStoreDto {
   @IsNotEmpty()
@@ -12,6 +19,17 @@ export class CreateStoreDto {
   @IsOptional()
   @IsString()
   address?: string;
+
+  // Localização para os estafetas (chega como texto no multipart)
+  @IsOptional()
+  @Type(() => Number)
+  @IsLatitude()
+  latitude?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsLongitude()
+  longitude?: number;
 
   @IsOptional()
   @IsString()

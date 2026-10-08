@@ -9,6 +9,9 @@ async function bootstrap() {
     origin: [
       'http://localhost:3000',
       'http://127.0.0.1:3000',
+      // App do estafeta (Expo) aberta no browser em desenvolvimento
+      'http://localhost:8081',
+      'http://127.0.0.1:8081',
     ],
     credentials: true,
     methods: [

@@ -1,5 +1,13 @@
 
-import { IsEnum } from 'class-validator';
+import {
+  IsEnum,
+  IsLatitude,
+  IsLongitude,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  MaxLength,
+} from 'class-validator';
 
 export enum OrderStatusDto {
   CART = 'CART',
@@ -38,5 +46,30 @@ export class CreateOrderDto {
 export class UpdateOrderStatusDto {
   @IsEnum(OrderStatusDto)
   status!: OrderStatusDto;
+}
+
+// =====================================================
+// CHECKOUT
+// =====================================================
+
+export class CheckoutDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(200)
+  delivery_address!: string;
+
+  // Coordenadas da morada (a app do cliente obtém-nas do GPS ou do mapa)
+  @IsOptional()
+  @IsLatitude()
+  delivery_latitude?: number;
+
+  @IsOptional()
+  @IsLongitude()
+  delivery_longitude?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  delivery_instructions?: string;
 }
 

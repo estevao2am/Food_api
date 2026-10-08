@@ -19,9 +19,10 @@ model User {
   password   String
   avatar_url String?
 
-  store         Store?
-  refresh_token RefreshToken?
-  orders        Order[]
+  store          Store?
+  courier        Courier?
+  refresh_tokens RefreshToken[]
+  orders         Order[]
 
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
@@ -32,20 +33,45 @@ model User {
 // ==============================
 // REFRESH TOKEN
 // ==============================
-
+// Um por sessão/dispositivo: o mesmo utilizador pode estar ligado na web e no telemóvel.
 model RefreshToken {
   id        String   @id @default(uuid())
   tokenHash String   @unique @map("token_hash")
   expiresIn DateTime @map("expires_in")
   isRevoked Boolean  @default(false) @map("is_revoked")
 
-  userId String @unique @map("user_id")
+  userId String @map("user_id")
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
+  @@index([userId])
   @@map("refresh_token")
+}
+
+// ==============================
+// VERIFICATION CODE
+// ==============================
+// Códigos de 6 dígitos (SMS de verificação do telemóvel e recuperação de password).
+// Só guardamos o hash do código.
+model VerificationCode {
+  id String @id @default(uuid())
+
+  purpose VerificationPurpose
+
+  // Telemóvel (só dígitos) ou email em minúsculas
+  target String
+
+  code_hash   String
+  attempts    Int       @default(0)
+  expires_at  DateTime
+  consumed_at DateTime?
+
+  created_at DateTime @default(now())
+
+  @@index([purpose, target])
+  @@map("verification_codes")
 }
 
 // ==============================
@@ -63,6 +89,10 @@ model Store {
   description    String?
   category       String?
   origin_country String?
+
+  // Localização da loja (ponto de recolha dos estafetas)
+  latitude  Float?
+  longitude Float?
 
   owner_id String @unique
 
@@ -147,12 +177,107 @@ model Order {
   // As lojas envolvidas neste pedido, cada uma com seu próprio subtotal e status
   order_stores OrderStore[]
 
+  // O estafeta responsável pela entrega (definido quando aceita o pedido)
+  courier_id String?
+
+  courier Courier? @relation(fields: [courier_id], references: [id], onDelete: SetNull)
+
+  // Entrega: definida no checkout
+  delivery_address      String?
+  delivery_latitude     Float?
+  delivery_longitude    Float?
+  delivery_instructions String?
+
+  // Valor pago ao estafeta por esta entrega, em cêntimos
+  delivery_fee_cents Int @default(0)
+
+  accepted_at  DateTime?
+  picked_up_at DateTime?
+  delivered_at DateTime?
+
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
 
   @@index([user_id])
   @@index([status])
+  @@index([courier_id])
   @@map("orders")
+}
+
+// ==============================
+// COURIER (ESTAFETA)
+// ==============================
+// Um usuário pode registar-se como estafeta para fazer entregas dos pedidos.
+model Courier {
+  id String @id @default(uuid())
+
+  // Só dígitos
+  phone             String    @unique
+  phone_verified_at DateTime?
+  document_number   String?
+  vehicle_type      VehicleType
+  vehicle_plate     String?
+
+  // Dados pessoais (nunca são devolvidos a outros utilizadores)
+  birth_date  DateTime? @db.Date
+  nif         String?
+  address     String?
+  postal_code String?
+  city        String?
+
+  // Pagamentos: o IBAN completo nunca sai da API, só a versão mascarada
+  iban        String?
+  iban_holder String?
+
+  status CourierStatus @default(OFFLINE)
+
+  // Validação da candidatura pela equipa
+  approval_status  CourierApprovalStatus @default(PENDING)
+  rejection_reason String?
+  reviewed_at      DateTime?
+
+  user_id String @unique
+
+  user User @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+  // Os pedidos que este estafeta aceitou entregar
+  deliveries Order[]
+
+  documents CourierDocument[]
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  @@index([status])
+  @@index([approval_status])
+  @@map("couriers")
+}
+
+// ==============================
+// COURIER DOCUMENT
+// ==============================
+// Fotografias dos documentos do estafeta, guardadas no Cloudinary em modo privado.
+model CourierDocument {
+  id String @id @default(uuid())
+
+  courier_id String
+
+  courier Courier @relation(fields: [courier_id], references: [id], onDelete: Cascade)
+
+  type CourierDocumentType
+
+  // Identificação do ficheiro no Cloudinary (upload privado, só acessível por URL assinado)
+  public_id String
+  format    String
+
+  status           CourierDocumentStatus @default(RECEIVED)
+  rejection_reason String?
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  @@unique([courier_id, type])
+  @@map("courier_documents")
 }
 
 // ==============================
@@ -222,4 +347,43 @@ enum OrderStatus {
   SHIPPED
   DELIVERED
   CANCELLED
+}
+
+enum CourierStatus {
+  AVAILABLE
+  BUSY
+  OFFLINE
+}
+
+enum VehicleType {
+  MOTORCYCLE
+  BICYCLE
+  E_BIKE
+  CAR
+  ON_FOOT
+}
+
+enum CourierApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum CourierDocumentType {
+  SELFIE
+  ID_FRONT
+  ID_BACK
+  DRIVING_LICENSE
+  INSURANCE
+}
+
+enum CourierDocumentStatus {
+  RECEIVED
+  APPROVED
+  REJECTED
+}
+
+enum VerificationPurpose {
+  PHONE_VERIFICATION
+  PASSWORD_RESET
 }
