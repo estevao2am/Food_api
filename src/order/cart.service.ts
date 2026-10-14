@@ -1,0 +1,350 @@
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import {
+  DeliveryMode,
+  OrderStatus,
+  PaymentMethod,
+  Prisma,
+  Product,
+} from '@prisma/client';
+
+import { errorBody } from '../common/http-error';
+import { PrismaService } from '../prisma/prisma.service';
+import { CheckoutDto } from './dto/order';
+import {
+  orderInclude,
+  recalculateOrderTotals,
+  reserveStock,
+} from './order.helpers';
+
+const DEFAULT_PAYMENT_TIMEOUT_MINUTES = 30;
+
+/**
+ * O carrinho é um pedido CART por utilizador, com produtos de várias lojas.
+ * Até ao checkout segue os preços atuais dos produtos e não reserva stock.
+ */
+@Injectable()
+export class CartService {
+  constructor(
+    private readonly prismaService: PrismaService,
+    private readonly configService: ConfigService,
+  ) {}
+
+  // ============================================
+  // CARRINHO
+  // ============================================
+
+  async getMyCart(userId: string) {
+    return this.prismaService.$transaction(async (tx) => {
+      const cartId = await this.getOrCreateCartId(tx, userId);
+      return this.refreshCart(tx, cartId);
+    });
+  }
+
+  async addItem(userId: string, productId: string, quantity: number) {
+    return this.prismaService.$transaction(async (tx) => {
+      const product = await tx.product.findUnique({
+        where: { id: productId },
+        include: { store: { select: { owner_id: true } } },
+      });
+
+      if (!product || !product.is_active) {
+        throw new NotFoundException('Produto não encontrado');
+      }
+
+      if (product.store.owner_id === userId) {
+        throw new BadRequestException(
+          errorBody(
+            'own_product',
+            'Não pode comprar produtos da sua própria loja.',
+          ),
+        );
+      }
+
+      const cartId = await this.getOrCreateCartId(tx, userId);
+
+      const orderStore = await tx.orderStore.upsert({
+        where: {
+          order_id_store_id: { order_id: cartId, store_id: product.store_id },
+        },
+        create: { order_id: cartId, store_id: product.store_id },
+        update: {},
+      });
+
+      const existing = await tx.orderItem.findUnique({
+        where: {
+          order_store_id_product_id: {
+            order_store_id: orderStore.id,
+            product_id: product.id,
+          },
+        },
+      });
+
+      const newQuantity = (existing?.quantity ?? 0) + quantity;
+      this.assertStock(product, newQuantity);
+
+      await tx.orderItem.upsert({
+        where: {
+          order_store_id_product_id: {
+            order_store_id: orderStore.id,
+            product_id: product.id,
+          },
+        },
+        create: {
+          order_store_id: orderStore.id,
+          product_id: product.id,
+          quantity,
+          unit_price: product.price,
+        },
+        update: { quantity: newQuantity },
+      });
+
+      return this.refreshCart(tx, cartId);
+    });
+  }
+
+  async updateItem(userId: string, productId: string, quantity: number) {
+    return this.prismaService.$transaction(async (tx) => {
+      const cartId = await this.getOrCreateCartId(tx, userId);
+      const item = await this.findCartItem(tx, cartId, productId);
+
+      this.assertStock(item.product, quantity);
+
+      await tx.orderItem.update({
+        where: { id: item.id },
+        data: { quantity },
+      });
+
+      return this.refreshCart(tx, cartId);
+    });
+  }
+
+  async removeItem(userId: string, productId: string) {
+    return this.prismaService.$transaction(async (tx) => {
+      const cartId = await this.getOrCreateCartId(tx, userId);
+      const item = await this.findCartItem(tx, cartId, productId);
+
+      await tx.orderItem.delete({ where: { id: item.id } });
+
+      return this.refreshCart(tx, cartId);
+    });
+  }
+
+  async clearCart(userId: string) {
+    return this.prismaService.$transaction(async (tx) => {
+      const cartId = await this.getOrCreateCartId(tx, userId);
+
+      // Os itens vão em cascata
+      await tx.orderStore.deleteMany({ where: { order_id: cartId } });
+
+      return this.refreshCart(tx, cartId);
+    });
+  }
+
+  // ============================================
+  // CHECKOUT
+  // ============================================
+
+  /**
+   * Tira a parte de uma loja do carrinho para um pedido novo e reserva o stock.
+   * - ONLINE: fica AWAITING_PAYMENT até o pagamento chegar (ver OrderService.markAsPaid)
+   *   ou até passar o prazo (o pedido é cancelado e o stock volta).
+   * - AT_STORE: vai logo para a loja (PENDING); paga-se ao levantar.
+   * O resto do carrinho fica como estava.
+   */
+  async checkout(userId: string, data: CheckoutDto) {
+    const shipping = data.delivery_mode === DeliveryMode.SHIPPING;
+    const online = data.payment_method === PaymentMethod.ONLINE;
+
+    if (!online && shipping) {
+      throw new BadRequestException(
+        errorBody(
+          'at_store_requires_pickup',
+          'Pagar na loja só é possível no levantamento.',
+        ),
+      );
+    }
+
+    return this.prismaService.$transaction(async (tx) => {
+      const cart = await tx.order.findFirst({
+        where: { user_id: userId, status: OrderStatus.CART },
+        select: { id: true },
+      });
+
+      if (cart) {
+        await this.refreshCart(tx, cart.id);
+      }
+
+      const orderStore =
+        cart &&
+        (await tx.orderStore.findUnique({
+          where: {
+            order_id_store_id: { order_id: cart.id, store_id: data.store_id },
+          },
+          include: {
+            items: { include: { product: { select: { name: true } } } },
+          },
+        }));
+
+      if (!cart || !orderStore || orderStore.items.length === 0) {
+        throw new BadRequestException(
+          errorBody('cart_empty', 'Não tem produtos desta loja no carrinho.'),
+        );
+      }
+
+      if (
+        data.expected_total !== undefined &&
+        data.expected_total !== orderStore.subtotal
+      ) {
+        throw new ConflictException(
+          errorBody(
+            'price_changed',
+            'Os preços mudaram. Reveja o carrinho antes de continuar.',
+          ),
+        );
+      }
+
+      await reserveStock(tx, orderStore.items);
+
+      const status = online
+        ? OrderStatus.AWAITING_PAYMENT
+        : OrderStatus.PENDING;
+
+      const order = await tx.order.create({
+        data: {
+          user_id: userId,
+          status,
+          total: orderStore.subtotal,
+          delivery_mode: data.delivery_mode,
+          payment_method: data.payment_method,
+          delivery_address: shipping ? data.delivery_address!.trim() : null,
+          delivery_latitude: shipping ? data.delivery_latitude : null,
+          delivery_longitude: shipping ? data.delivery_longitude : null,
+          delivery_instructions: data.delivery_instructions?.trim() || null,
+          payment_expires_at: online
+            ? new Date(Date.now() + this.paymentTimeoutMinutes() * 60_000)
+            : null,
+          status_history: { create: { status } },
+        },
+      });
+
+      // Os itens desta loja passam do carrinho para o pedido
+      await tx.orderStore.update({
+        where: { id: orderStore.id },
+        data: { order_id: order.id },
+      });
+      await recalculateOrderTotals(tx, cart.id);
+
+      return tx.order.findUniqueOrThrow({
+        where: { id: order.id },
+        include: orderInclude(),
+      });
+    });
+  }
+
+  // ============================================
+  // AUXILIARES
+  // ============================================
+
+  private async getOrCreateCartId(
+    tx: Prisma.TransactionClient,
+    userId: string,
+  ) {
+    const cart = await tx.order.findFirst({
+      where: { user_id: userId, status: OrderStatus.CART },
+      select: { id: true },
+      orderBy: { created_at: 'asc' },
+    });
+
+    if (cart) {
+      return cart.id;
+    }
+
+    const created = await tx.order.create({
+      data: { user_id: userId, status: OrderStatus.CART, total: 0 },
+      select: { id: true },
+    });
+
+    return created.id;
+  }
+
+  private async findCartItem(
+    tx: Prisma.TransactionClient,
+    cartId: string,
+    productId: string,
+  ) {
+    const item = await tx.orderItem.findFirst({
+      where: { product_id: productId, order_store: { order_id: cartId } },
+      include: { product: true },
+    });
+
+    if (!item) {
+      throw new NotFoundException('Este produto não está no carrinho');
+    }
+
+    return item;
+  }
+
+  private assertStock(product: Product, quantity: number) {
+    if (quantity > product.stock) {
+      throw new BadRequestException(
+        errorBody(
+          'out_of_stock',
+          product.stock === 0
+            ? `"${product.name}" está esgotado.`
+            : `Só há ${product.stock} unidade(s) de "${product.name}".`,
+        ),
+      );
+    }
+  }
+
+  /**
+   * Põe o carrinho em dia com os produtos: tira os que foram apagados,
+   * atualiza os preços e as lojas vazias, recalcula os totais e devolve-o.
+   */
+  private async refreshCart(tx: Prisma.TransactionClient, cartId: string) {
+    await tx.orderItem.deleteMany({
+      where: {
+        order_store: { order_id: cartId },
+        product: { is_active: false },
+      },
+    });
+
+    const items = await tx.orderItem.findMany({
+      where: { order_store: { order_id: cartId } },
+      include: { product: { select: { price: true } } },
+    });
+
+    for (const item of items) {
+      if (item.unit_price !== item.product.price) {
+        await tx.orderItem.update({
+          where: { id: item.id },
+          data: { unit_price: item.product.price },
+        });
+      }
+    }
+
+    await tx.orderStore.deleteMany({
+      where: { order_id: cartId, items: { none: {} } },
+    });
+
+    await recalculateOrderTotals(tx, cartId);
+
+    return tx.order.findUniqueOrThrow({
+      where: { id: cartId },
+      include: orderInclude(),
+    });
+  }
+
+  private paymentTimeoutMinutes() {
+    return (
+      Number(this.configService.get('ORDER_PAYMENT_TIMEOUT_MINUTES')) ||
+      DEFAULT_PAYMENT_TIMEOUT_MINUTES
+    );
+  }
+}

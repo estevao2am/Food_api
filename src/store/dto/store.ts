@@ -20,7 +20,7 @@ export class CreateStoreDto {
   @IsString()
   address?: string;
 
-  // Localização para os estafetas (chega como texto no multipart)
+  // Localização da loja (chega como texto no multipart)
   @IsOptional()
   @Type(() => Number)
   @IsLatitude()

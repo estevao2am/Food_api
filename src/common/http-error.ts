@@ -1,5 +1,5 @@
 /**
- * Corpo de erro com um código estável que os clientes (app do estafeta, web) podem testar,
+ * Corpo de erro com um código estável que os clientes (web, apps) podem testar,
  * além da mensagem em português para mostrar ao utilizador.
  *
  * Exemplo: throw new ConflictException(errorBody('email_taken', 'Já existe uma conta com este email.'))

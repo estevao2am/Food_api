@@ -3,15 +3,13 @@ import { ValidationPipe } from '@nestjs/common';
 import { AppModule } from './app.module';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  // rawBody: o webhook de pagamentos valida a assinatura sobre o corpo original (req.rawBody)
+  const app = await NestFactory.create(AppModule, { rawBody: true });
 
   app.enableCors({
     origin: [
       'http://localhost:3000',
       'http://127.0.0.1:3000',
-      // App do estafeta (Expo) aberta no browser em desenvolvimento
-      'http://localhost:8081',
-      'http://127.0.0.1:8081',
     ],
     credentials: true,
     methods: [

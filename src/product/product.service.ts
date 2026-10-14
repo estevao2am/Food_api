@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   InternalServerErrorException,
   NotFoundException,
@@ -95,6 +96,7 @@ export class ProductService {
         name: data.name,
         description: data.description,
         price: data.price,
+        stock: data.stock ?? 0,
         image_url: imageUrl,
 
         store: {
@@ -119,6 +121,7 @@ export class ProductService {
 
     const [products, total] = await Promise.all([
       this.prismaService.product.findMany({
+        where: { is_active: true },
         skip,
         take: limit,
         orderBy: {
@@ -126,7 +129,7 @@ export class ProductService {
         },
       }),
 
-      this.prismaService.product.count(),
+      this.prismaService.product.count({ where: { is_active: true } }),
     ]);
 
     return {
@@ -147,15 +150,25 @@ export class ProductService {
       where: { id },
     });
 
-    if (!product) {
+    if (!product || !product.is_active) {
       throw new NotFoundException('Product not found');
     }
 
     return product;
   }
 
-  async updateProduct(id: string, data: UpdateProductDto) {
-    await this.findProductById(id);
+  async updateProduct(id: string, userId: string, data: UpdateProductDto) {
+    await this.findOwnProduct(id, userId);
+
+    if (data.category_id) {
+      const category = await this.prismaService.category.findUnique({
+        where: { id: data.category_id },
+      });
+
+      if (!category) {
+        throw new BadRequestException('Categoria não encontrada');
+      }
+    }
 
     return await this.prismaService.product.update({
       where: { id },
@@ -163,12 +176,34 @@ export class ProductService {
     });
   }
 
-  async deleteProduct(id: string) {
-    await this.findProductById(id);
+  /**
+   * Desativa o produto em vez de o apagar: os pedidos antigos continuam a
+   * apontar para ele. Sai das listagens e dos carrinhos.
+   */
+  async deleteProduct(id: string, userId: string) {
+    await this.findOwnProduct(id, userId);
 
-    return await this.prismaService.product.delete({
+    return await this.prismaService.product.update({
       where: { id },
+      data: { is_active: false },
     });
+  }
+
+  private async findOwnProduct(id: string, userId: string) {
+    const product = await this.prismaService.product.findUnique({
+      where: { id },
+      include: { store: { select: { owner_id: true } } },
+    });
+
+    if (!product || !product.is_active) {
+      throw new NotFoundException('Product not found');
+    }
+
+    if (product.store.owner_id !== userId) {
+      throw new ForbiddenException('Este produto não é da sua loja');
+    }
+
+    return product;
   }
 
   async findProductsByStoreId(storeId: string, page = 1) {
@@ -185,7 +220,7 @@ export class ProductService {
 
     const [products, total] = await Promise.all([
       this.prismaService.product.findMany({
-        where: { store_id: storeId },
+        where: { store_id: storeId, is_active: true },
         skip,
         take: limit,
         orderBy: {
@@ -193,7 +228,9 @@ export class ProductService {
         },
       }),
 
-      this.prismaService.product.count({ where: { store_id: storeId } }),
+      this.prismaService.product.count({
+        where: { store_id: storeId, is_active: true },
+      }),
     ]);
 
     return {

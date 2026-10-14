@@ -20,7 +20,6 @@ model User {
   avatar_url String?
 
   store          Store?
-  courier        Courier?
   refresh_tokens RefreshToken[]
   orders         Order[]
 
@@ -53,14 +52,14 @@ model RefreshToken {
 // ==============================
 // VERIFICATION CODE
 // ==============================
-// Códigos de 6 dígitos (SMS de verificação do telemóvel e recuperação de password).
+// Códigos de 6 dígitos (recuperação de password).
 // Só guardamos o hash do código.
 model VerificationCode {
   id String @id @default(uuid())
 
   purpose VerificationPurpose
 
-  // Telemóvel (só dígitos) ou email em minúsculas
+  // Email em minúsculas
   target String
 
   code_hash   String
@@ -90,7 +89,7 @@ model Store {
   category       String?
   origin_country String?
 
-  // Localização da loja (ponto de recolha dos estafetas)
+  // Localização da loja
   latitude  Float?
   longitude Float?
 
@@ -135,11 +134,16 @@ model Product {
 
   name        String
   description String
+  // Em cêntimos (1250 = 12,50 €), como o Stripe espera
   price       Int
   image_url   String?
 
   store_id String
+  // Unidades à venda. O checkout reserva-as; voltam se o pedido for cancelado.
   stock    Int    @default(0)
+
+  // Apagar um produto só o desativa: os pedidos antigos continuam a apontar para ele
+  is_active Boolean @default(true)
 
   store Store @relation(fields: [store_id], references: [id], onDelete: Cascade)
 
@@ -161,7 +165,9 @@ model Product {
 // ==============================
 // ORDER
 // ==============================
-// Um pedido é feito por um usuário e pode incluir produtos de diferentes lojas. Cada loja terá seu próprio subtotal e status de pedido.
+// O carrinho (status CART) é um pedido que pode ter produtos de várias lojas.
+// O checkout é feito por loja: tira essa loja do carrinho para um pedido novo,
+// por isso cada pedido feito tem uma só loja (e um só pagamento).
 model Order {
   id String @id @default(uuid())
 
@@ -169,115 +175,96 @@ model Order {
 
   user User @relation(fields: [user_id], references: [id])
 
-  // O valor total do pedido, que é a soma dos subtotais de cada loja envolvida
+  // Soma dos subtotais das lojas, em cêntimos. É o valor a cobrar.
   total Int @default(0)
 
   status OrderStatus @default(CART)
 
-  // As lojas envolvidas neste pedido, cada uma com seu próprio subtotal e status
+  // As lojas envolvidas neste pedido, cada uma com seu próprio subtotal
   order_stores OrderStore[]
 
-  // O estafeta responsável pela entrega (definido quando aceita o pedido)
-  courier_id String?
+  // Quando o pedido entrou em cada estado (linha temporal)
+  status_history OrderStatusHistory[]
 
-  courier Courier? @relation(fields: [courier_id], references: [id], onDelete: SetNull)
+  // Definidos no checkout
+  delivery_mode  DeliveryMode?
+  payment_method PaymentMethod?
 
-  // Entrega: definida no checkout
+  // Entrega (obrigatória no envio; no levantamento é a morada da loja)
   delivery_address      String?
   delivery_latitude     Float?
   delivery_longitude    Float?
   delivery_instructions String?
 
-  // Valor pago ao estafeta por esta entrega, em cêntimos
-  delivery_fee_cents Int @default(0)
+  // Pagamento online: passado este prazo sem pagar, o pedido é cancelado e o stock volta
+  payment_expires_at DateTime?
+  paid_at            DateTime?
+  // Id do pagamento no fornecedor (ex.: PaymentIntent do Stripe)
+  payment_reference  String?   @unique
 
-  accepted_at  DateTime?
-  picked_up_at DateTime?
-  delivered_at DateTime?
+  cancelled_by  CancelledBy?
+  cancel_reason String?
+
+  // Pedido pago e cancelado: o dinheiro tem de voltar ao cliente
+  refund_status RefundStatus?
+
+  // Tentativas de cobrança no Stripe
+  payments Payment[]
 
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
 
   @@index([user_id])
   @@index([status])
-  @@index([courier_id])
   @@map("orders")
 }
 
 // ==============================
-// COURIER (ESTAFETA)
+// PAYMENT
 // ==============================
-// Um usuário pode registar-se como estafeta para fazer entregas dos pedidos.
-model Courier {
+// Cada cobrança de um pedido no Stripe (um PaymentIntent).
+// O pedido guarda o estado do negócio; isto guarda o do Stripe.
+model Payment {
   id String @id @default(uuid())
 
-  // Só dígitos
-  phone             String    @unique
-  phone_verified_at DateTime?
-  document_number   String?
-  vehicle_type      VehicleType
-  vehicle_plate     String?
+  order_id String
 
-  // Dados pessoais (nunca são devolvidos a outros utilizadores)
-  birth_date  DateTime? @db.Date
-  nif         String?
-  address     String?
-  postal_code String?
-  city        String?
+  order Order @relation(fields: [order_id], references: [id])
 
-  // Pagamentos: o IBAN completo nunca sai da API, só a versão mascarada
-  iban        String?
-  iban_holder String?
+  stripe_payment_intent_id String  @unique
+  stripe_refund_id         String?
 
-  status CourierStatus @default(OFFLINE)
+  // Em cêntimos
+  amount   Int
+  currency String
 
-  // Validação da candidatura pela equipa
-  approval_status  CourierApprovalStatus @default(PENDING)
-  rejection_reason String?
-  reviewed_at      DateTime?
-
-  user_id String @unique
-
-  user User @relation(fields: [user_id], references: [id], onDelete: Cascade)
-
-  // Os pedidos que este estafeta aceitou entregar
-  deliveries Order[]
-
-  documents CourierDocument[]
+  status PaymentStatus @default(PENDING)
 
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
 
+  @@index([order_id])
   @@index([status])
-  @@index([approval_status])
-  @@map("couriers")
+  @@map("payments")
 }
 
 // ==============================
-// COURIER DOCUMENT
+// ORDER STATUS HISTORY
 // ==============================
-// Fotografias dos documentos do estafeta, guardadas no Cloudinary em modo privado.
-model CourierDocument {
+
+model OrderStatusHistory {
   id String @id @default(uuid())
 
-  courier_id String
+  order_id String
 
-  courier Courier @relation(fields: [courier_id], references: [id], onDelete: Cascade)
+  order Order @relation(fields: [order_id], references: [id], onDelete: Cascade)
 
-  type CourierDocumentType
-
-  // Identificação do ficheiro no Cloudinary (upload privado, só acessível por URL assinado)
-  public_id String
-  format    String
-
-  status           CourierDocumentStatus @default(RECEIVED)
-  rejection_reason String?
+  status OrderStatus
 
   created_at DateTime @default(now())
-  updated_at DateTime @updatedAt
 
-  @@unique([courier_id, type])
-  @@map("courier_documents")
+  @@index([order_id])
+  @@map("order_status_history")
 }
 
 // ==============================
@@ -295,6 +282,7 @@ model OrderStore {
 
   store Store @relation(fields: [store_id], references: [id])
 
+  // Em cêntimos: é o que a loja recebe
   subtotal Int @default(0)
 
   items OrderItem[]
@@ -325,6 +313,7 @@ model OrderItem {
 
   quantity Int
 
+  // Preço em cêntimos. No carrinho segue o do produto; no checkout fica fixo.
   unit_price Int
 
   created_at DateTime @default(now())
@@ -339,51 +328,50 @@ model OrderItem {
 // ENUM
 // ==============================
 
+// Envio:          AWAITING_PAYMENT -> PENDING -> PREPARING -> SHIPPED -> DELIVERED -> COMPLETED
+// Levantamento:   AWAITING_PAYMENT -> PENDING -> PREPARING -> READY -> COMPLETED
+// "Pagar na loja" salta o AWAITING_PAYMENT.
 enum OrderStatus {
   CART
-  PENDING
-  CONFIRMED
-  PROCESSING
-  SHIPPED
-  DELIVERED
+  AWAITING_PAYMENT // checkout feito, stock reservado, à espera do pagamento online
+  PENDING // chegou à loja: à espera que a aceite
+  PREPARING
+  READY // levantamento: pronto a levantar
+  SHIPPED // envio: entregue à transportadora
+  DELIVERED // envio: entregue, à espera que o cliente confirme
+  COMPLETED
   CANCELLED
 }
 
-enum CourierStatus {
-  AVAILABLE
-  BUSY
-  OFFLINE
+enum DeliveryMode {
+  SHIPPING // envio para a morada do cliente
+  PICKUP // o cliente levanta na loja
 }
 
-enum VehicleType {
-  MOTORCYCLE
-  BICYCLE
-  E_BIKE
-  CAR
-  ON_FOOT
+enum PaymentMethod {
+  ONLINE // cartão, MB WAY… (fornecedor de pagamentos)
+  AT_STORE // paga ao levantar (só no levantamento)
 }
 
-enum CourierApprovalStatus {
+enum CancelledBy {
+  CUSTOMER
+  STORE
+  SYSTEM // pagamento expirou ou falhou
+}
+
+enum RefundStatus {
   PENDING
-  APPROVED
-  REJECTED
+  COMPLETED
 }
 
-enum CourierDocumentType {
-  SELFIE
-  ID_FRONT
-  ID_BACK
-  DRIVING_LICENSE
-  INSURANCE
-}
-
-enum CourierDocumentStatus {
-  RECEIVED
-  APPROVED
-  REJECTED
+enum PaymentStatus {
+  PENDING // à espera que o cliente pague
+  SUCCEEDED
+  CANCELLED // cancelado no Stripe: o pedido deixou de estar por pagar
+  REFUND_PENDING // reembolso pedido ao Stripe
+  REFUNDED
 }
 
 enum VerificationPurpose {
-  PHONE_VERIFICATION
   PASSWORD_RESET
 }

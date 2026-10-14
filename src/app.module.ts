@@ -8,8 +8,9 @@ import { StoreModule } from './store/store.module';
 import { CategoryModule } from './category/category.module';
 import { ProductModule } from './product/product.module';
 import { OrderModule } from './order/order.module';
-import { CourierModule } from './courier/courier.module';
 import { MailModule } from './config/mail/mail.module';
+import { PaymentsModule } from './payments/payments.module';
+import { StripeModule } from './stripe/stripe.module';
 
 @Module({
   imports: [
@@ -24,7 +25,8 @@ import { MailModule } from './config/mail/mail.module';
     CategoryModule,
     ProductModule,
     OrderModule,
-    CourierModule,
+    PaymentsModule,
+    StripeModule,
   ],
   controllers: [AppController],
   providers: [AppService],

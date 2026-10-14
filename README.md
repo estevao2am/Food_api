@@ -76,40 +76,62 @@ npm run start:dev
 - `GET /users/me` - Get authenticated user profile
 - `GET /users/:id` - Get user by id
 
-### Couriers (app do estafeta)
-
-Registo (público), em três passos:
-
-- `POST /courier/signup/start` - `{ email, phone }` → checks both are free (`409 email_taken` / `phone_taken`) and sends the SMS code. Calling it again resends (max. once every 30 s). While no SMS provider is configured, the code is logged and, outside production, returned as `dev_code`.
-- `POST /courier/signup/verify-phone` - `{ phone, code }` → `{ phone_token }` (30 min)
-- `POST /courier/signup` - account + personal data + IBAN + `phone_token` → tokens; the courier starts as `PENDING`
-
-Estafeta autenticado:
-
-- `GET /courier/me` / `PATCH /courier/me` - Profile (the full IBAN is never returned, only `iban_masked`)
-- `POST /courier/me/documents/:type` - Multipart field `file` (JPG/PNG, 8 MB). Types: `SELFIE`, `ID_FRONT`, `ID_BACK`, `DRIVING_LICENSE`, `INSURANCE`. Stored as private files in Cloudinary.
-- `PATCH /courier/me/status` - `AVAILABLE` / `OFFLINE` (only approved couriers can go `AVAILABLE`)
-- `GET /courier/deliveries/available` - `CONFIRMED`/`PROCESSING` orders without a courier
-- `PATCH /courier/deliveries/:orderId/accept` → `pickup` → `complete`
-- `GET /courier/me/active-delivery` - `{ data: order | null }`
-- `GET /courier/me/earnings?from=&to=` - Delivered orders and `total_cents` in the range (max. 92 days)
-- `GET /courier/me/deliveries` - Full history
-
-Back-office (header `x-admin-key: $ADMIN_API_KEY`):
-
-- `GET /admin/couriers?approval_status=PENDING` - Applications with temporary (15 min) document URLs
-- `PATCH /admin/couriers/:id/approval` - `{ status: "APPROVED" | "REJECTED", reason? }` (reason required to reject; shown in the app)
-- `PATCH /admin/couriers/:id/documents/:type` - `{ status, reason? }`
-
-```bash
-curl -X PATCH http://localhost:3001/admin/couriers/<id>/approval \
-  -H "x-admin-key: $ADMIN_API_KEY" -H "Content-Type: application/json" \
-  -d '{"status":"APPROVED"}'
-```
-
 ### Orders
 
-- `POST /order/checkout` - `{ delivery_address, delivery_latitude?, delivery_longitude?, delivery_instructions? }` closes the cart (`PENDING`) and sets `delivery_fee_cents`. Couriers only see the order once it is `CONFIRMED` (store confirmation is not implemented yet).
+All order routes require authentication. Money is always in **cents** (`1250` = €12.50).
+
+The cart is one `CART` order per user and can hold several stores. Checkout is per store: it moves that store's items into a new order, so every placed order has a single store and a single payment.
+
+```
+Shipping:  AWAITING_PAYMENT -> PENDING -> PREPARING -> SHIPPED -> DELIVERED -> COMPLETED
+Pickup:    AWAITING_PAYMENT -> PENDING -> PREPARING -> READY -> COMPLETED
+```
+
+`AT_STORE` payment (pickup only) skips `AWAITING_PAYMENT`. Stock is reserved at checkout and goes back when an order is cancelled.
+
+Cart
+- `GET /order/cart` - Get (or create) the cart. Prices follow the products until checkout
+- `DELETE /order/cart` - Empty the cart
+- `POST /order/cart/item` - `{ product_id, quantity }` adds to what is already there
+- `PATCH /order/cart/item/:productId` - `{ quantity }`
+- `DELETE /order/cart/item/:productId`
+- `POST /order/checkout` - `{ store_id, delivery_mode: SHIPPING|PICKUP, payment_method: ONLINE|AT_STORE, delivery_address? (shipping), delivery_latitude?, delivery_longitude?, delivery_instructions?, expected_total? }`. Fails with `out_of_stock` (409) or, when `expected_total` no longer matches, `price_changed` (409)
+
+Customer
+- `GET /order?status=&page=` - My orders
+- `GET /order/:id` - Visible to the buyer and to the store once the order reached it
+- `POST /order/:id/cancel` - `{ reason? }` while `AWAITING_PAYMENT` or `PENDING`
+- `POST /order/:id/confirm` - `DELIVERED -> COMPLETED`. Done automatically after `ORDER_AUTO_COMPLETE_DAYS`
+
+Store owner
+- `GET /order/store?status=&page=` - Orders received by my store (unpaid ones are hidden)
+- `PATCH /order/:id/status` - `{ status, reason? }`. Accept (`PREPARING`), `READY`/`SHIPPED`, `DELIVERED`, `COMPLETED` (pickup collected) or `CANCELLED` until it ships
+
+Unpaid orders are cancelled after `ORDER_PAYMENT_TIMEOUT_MINUTES` (default 30).
+
+### Payments (Stripe)
+
+`ONLINE` orders are charged with Stripe PaymentIntents, in euros. Each attempt is stored in the `payments` table.
+
+- `POST /payments/orders/:orderId` - Start (or resume) paying an `AWAITING_PAYMENT` order. Returns `{ payment_id, client_secret, amount, currency, expires_at }`: pass `client_secret` to the Payment Element (web, `stripe.confirmPayment`) or the PaymentSheet (mobile). Calling it again returns the same PaymentIntent
+- `POST /payments/orders/:orderId/confirm` - Finish the payment in the backend, without waiting for the webhook. `{ payment_method: "pm_…" }` (created by Stripe in the app; `pm_card_visa` in test mode) confirms it here; with no body it only fetches the state from Stripe after the app confirmed. Returns `{ payment_status, next_action, client_secret, order }`: `succeeded` → order is `PENDING`; `requires_action` → the app authenticates (3D Secure, MB WAY) with `client_secret` and calls this again. Declined card → `402 payment_declined`
+- `POST /payments/webhook` - Called by Stripe (checks the `stripe-signature` header). Subscribe to `payment_intent.succeeded`, `payment_intent.canceled`, `charge.refunded` and `refund.failed`
+
+When the payment succeeds, the webhook moves the order to `PENDING` (the store sees it). Once a minute the API also:
+- cancels open PaymentIntents of orders that are no longer payable (expired or cancelled), so they can't be paid anymore;
+- refunds paid orders that were cancelled (`refund_status: PENDING` → `COMPLETED`);
+- refunds payments that arrive for an order that no longer expected them (paid after it expired).
+
+Payment methods (card, MB WAY…) are turned on in the Stripe Dashboard. Avoid methods that take days to confirm (e.g. Multibanco) unless you raise `ORDER_PAYMENT_TIMEOUT_MINUTES`.
+
+Local webhooks with the [Stripe CLI](https://docs.stripe.com/stripe-cli):
+
+```bash
+stripe listen \
+  --events payment_intent.succeeded,payment_intent.canceled,charge.refunded,refund.failed \
+  --forward-to localhost:3001/payments/webhook
+# copy the whsec_... it prints into STRIPE_WEBHOOK_SECRET and restart the API
+```
 
 ### Demo data
 
@@ -117,7 +139,7 @@ curl -X PATCH http://localhost:3001/admin/couriers/<id>/approval \
 npx prisma db seed
 ```
 
-Creates three stores in Lisbon (with coordinates), customers and up to 4 orders ready for pickup. Safe to run again: it tops the open orders back up to 4. Courier accounts (password `Kiksi123!`): `demo@kiksi.pt` (approved) and `pendente@kiksi.pt` (pending).
+Creates three stores in Lisbon (with coordinates), customers and up to 4 `PENDING` orders waiting for the store to accept them. Safe to run again: it tops them back up to 4. All accounts use the password `Kiksi123!`.
 
 ### Stores
 
@@ -137,11 +159,12 @@ Creates three stores in Lisbon (with coordinates), customers and up to 4 orders 
 
 ### Products
 
-- `POST /product` - Create a product with image upload
+- `POST /product` - Create a product with image upload (`price` in cents, `stock`)
 - `GET /product` - List products
 - `GET /product/:id` - Get product by id
-- `PATCH /product/:id` - Update a product
-- `DELETE /product/:id` - Delete a product
+- `GET /product/store/:storeId` - List a store's products
+- `PATCH /product/:id` - Update a product, including `stock` (store owner only)
+- `DELETE /product/:id` - Deactivate a product (store owner only). Past orders keep pointing to it; it leaves listings and carts
 
 ## Authentication
 

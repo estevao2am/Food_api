@@ -1,351 +1,525 @@
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
+  Logger,
   NotFoundException,
-  BadRequestException,
+  OnModuleDestroy,
+  OnModuleInit,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import {
+  CancelledBy,
+  DeliveryMode,
+  Order,
+  OrderStatus,
+  PaymentMethod,
+  Prisma,
+  RefundStatus,
+} from '@prisma/client';
 
+import { errorBody } from '../common/http-error';
 import { PrismaService } from '../prisma/prisma.service';
-import { OrderStatus } from '@prisma/client';
-import { CheckoutDto } from './dto/order';
-import { deliveryFeeCents } from './delivery-fee';
+import { ListOrdersQueryDto, UpdateOrderStatusDto } from './dto/order';
+import { buyerSelect, orderInclude, releaseStock } from './order.helpers';
+import {
+  CUSTOMER_CANCELLABLE,
+  REACHED_STORE,
+  canStoreMove,
+} from './order-status';
 
+const PAGE_SIZE = 10;
+const SWEEP_INTERVAL_MS = 60_000;
+const DAY_MS = 24 * 60 * 60_000;
+// Igual ao AUTO_CONFIRM_DAYS das apps
+const DEFAULT_AUTO_COMPLETE_DAYS = 2;
+
+/**
+ * Pedidos depois do checkout: o que o cliente vê e faz, as vendas da loja e os
+ * pontos onde o módulo de pagamentos entra (markAsPaid, cancelUnpaid, markRefunded).
+ */
 @Injectable()
-export class OrderService {
-  constructor(private readonly prismaService: PrismaService) {}
+export class OrderService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(OrderService.name);
+  private sweeper?: NodeJS.Timeout;
+
+  constructor(
+    private readonly prismaService: PrismaService,
+    private readonly configService: ConfigService,
+  ) {}
+
+  // De minuto a minuto: cancela pagamentos expirados e conclui entregas
+  // que o cliente não confirmou.
+  onModuleInit() {
+    this.sweeper = setInterval(() => void this.sweep(), SWEEP_INTERVAL_MS);
+    this.sweeper.unref();
+  }
+
+  onModuleDestroy() {
+    clearInterval(this.sweeper);
+  }
 
   // ============================================
-  // CRIAR ORDER / CARRINHO
+  // CLIENTE
   // ============================================
 
-  async createOrder(userId: string) {
-    // Verificar se já existe um carrinho
-    // aberto para este usuário
-    const existingCart = await this.prismaService.order.findFirst({
+  async listMyOrders(userId: string, query: ListOrdersQueryDto) {
+    return this.paginate(
+      {
+        user_id: userId,
+        status: query.status ?? { not: OrderStatus.CART },
+      },
+      orderInclude(),
+      query.page,
+    );
+  }
+
+  /** O comprador vê sempre; a loja vê depois de o pedido lhe chegar. */
+  async findOrder(userId: string, orderId: string) {
+    const order = await this.prismaService.order.findFirst({
       where: {
-        user_id: userId,
-        status: OrderStatus.CART,
-      },
-    });
-
-    if (existingCart) {
-      throw new ConflictException('Você já possui um carrinho ativo');
-    }
-
-    // Criar o carrinho
-    const order = await this.prismaService.order.create({
-      data: {
-        user_id: userId,
-        total: 0,
-        status: OrderStatus.CART,
-      },
-
-      include: {
-        order_stores: {
-          include: {
-            store: true,
-            items: {
-              include: {
-                product: true,
-              },
-            },
+        id: orderId,
+        OR: [
+          { user_id: userId },
+          {
+            order_stores: { some: { store: { owner_id: userId } } },
+            status_history: { some: { status: { in: REACHED_STORE } } },
           },
-        },
+        ],
       },
+      include: { ...orderInclude(), user: buyerSelect },
     });
+
+    if (!order) {
+      throw new NotFoundException('Pedido não encontrado');
+    }
 
     return order;
   }
 
-  async getMyCart(userId: string) {
-    const cart = await this.prismaService.order.findFirst({
-      where: {
-        user_id: userId,
-        status: OrderStatus.CART,
-      },
+  async cancelByCustomer(userId: string, orderId: string, reason?: string) {
+    return this.prismaService.$transaction(async (tx) => {
+      const order = await this.findOwnOrder(tx, userId, orderId);
 
-      include: {
-        order_stores: {
-          include: {
-            store: true,
+      if (!CUSTOMER_CANCELLABLE.includes(order.status)) {
+        throw new BadRequestException(
+          errorBody(
+            'order_not_cancellable',
+            'A loja já aceitou este pedido. Fale com a loja para o cancelar.',
+          ),
+        );
+      }
 
-            items: {
-              include: {
-                product: true,
-              },
-            },
-          },
-        },
-      },
+      await this.cancel(tx, order, CancelledBy.CUSTOMER, reason);
+
+      return this.reload(tx, order.id);
     });
-
-    if (!cart) {
-      throw new NotFoundException('Você não possui um carrinho ativo');
-    }
-
-    return cart;
   }
 
-  async addItem(userId: string, productId: string, quantity: number) {
-    if (quantity <= 0) {
-      throw new BadRequestException('Quantidade inválida');
-    }
+  /** "Está tudo bem": o cliente confirma que recebeu o envio. */
+  async confirmReceived(userId: string, orderId: string) {
+    return this.prismaService.$transaction(async (tx) => {
+      const order = await this.findOwnOrder(tx, userId, orderId);
 
-    const product = await this.prismaService.product.findUnique({
-      where: { id: productId },
-    });
+      if (order.status !== OrderStatus.DELIVERED) {
+        throw new BadRequestException(
+          errorBody(
+            'invalid_status_transition',
+            'Só pode confirmar um pedido que já foi entregue.',
+          ),
+        );
+      }
 
-    if (!product) {
-      throw new NotFoundException('Produto não encontrado');
-    }
+      await this.transition(tx, order, OrderStatus.COMPLETED);
 
-    if (product.stock < quantity) {
-      throw new BadRequestException(
-        'Quantidade solicitada maior que o estoque',
-      );
-    }
-
-    const cart = await this.prismaService.order.findFirst({
-      where: {
-        user_id: userId,
-        status: OrderStatus.CART,
-      },
-    });
-
-    if (!cart) {
-      throw new NotFoundException('Você não possui um carrinho ativo');
-    }
-
-    // Find or create the OrderStore for this product's store
-    let orderStore = await this.prismaService.orderStore.findFirst({
-      where: {
-        order_id: cart.id,
-        store_id: product.store_id,
-      },
-    });
-
-    if (!orderStore) {
-      orderStore = await this.prismaService.orderStore.create({
-        data: {
-          order_id: cart.id,
-          store_id: product.store_id,
-          subtotal: 0,
-        },
-      });
-    }
-
-    // Find existing item in this orderStore
-    const existingItem = await this.prismaService.orderItem.findFirst({
-      where: {
-        order_store_id: orderStore.id,
-        product_id: product.id,
-      },
-    });
-
-    const itemTotal = product.price * quantity;
-
-    if (existingItem) {
-      await this.prismaService.orderItem.update({
-        where: { id: existingItem.id },
-        data: {
-          quantity: existingItem.quantity + quantity,
-        },
-      });
-    } else {
-      await this.prismaService.orderItem.create({
-        data: {
-          order_store_id: orderStore.id,
-          product_id: product.id,
-          quantity,
-          unit_price: product.price,
-        },
-      });
-    }
-
-    // Update subtotals
-    await this.prismaService.orderStore.update({
-      where: { id: orderStore.id },
-      data: {
-        subtotal: { increment: itemTotal },
-      },
-    });
-
-    await this.prismaService.order.update({
-      where: { id: cart.id },
-      data: {
-        total: { increment: itemTotal },
-      },
-    });
-
-    // Return updated cart with included relations
-    return this.prismaService.order.findUnique({
-      where: { id: cart.id },
-      include: {
-        order_stores: {
-          include: {
-            store: true,
-            items: {
-              include: {
-                product: true,
-              },
-            },
-          },
-        },
-      },
+      return this.reload(tx, order.id);
     });
   }
 
   // ============================================
-  // CHECKOUT: MORADA E TAXA DE ENTREGA
+  // LOJA (VENDAS)
+  // ============================================
+
+  async listStoreOrders(userId: string, query: ListOrdersQueryDto) {
+    const store = await this.findOwnStore(userId);
+
+    return this.paginate(
+      {
+        order_stores: { some: { store_id: store.id } },
+        status: query.status,
+        status_history: { some: { status: { in: REACHED_STORE } } },
+      },
+      { ...orderInclude(store.id), user: buyerSelect },
+      query.page,
+    );
+  }
+
+  async updateStatusByStore(
+    userId: string,
+    orderId: string,
+    data: UpdateOrderStatusDto,
+  ) {
+    const store = await this.findOwnStore(userId);
+
+    return this.prismaService.$transaction(async (tx) => {
+      const order = await tx.order.findFirst({
+        where: {
+          id: orderId,
+          order_stores: { some: { store_id: store.id } },
+          status_history: { some: { status: { in: REACHED_STORE } } },
+        },
+      });
+
+      if (!order) {
+        throw new NotFoundException('Pedido não encontrado');
+      }
+
+      const mode = order.delivery_mode ?? DeliveryMode.SHIPPING;
+
+      if (!canStoreMove(mode, order.status, data.status)) {
+        throw new BadRequestException(
+          errorBody(
+            'invalid_status_transition',
+            `Não é possível passar o pedido de ${order.status} para ${data.status}.`,
+          ),
+        );
+      }
+
+      if (data.status === OrderStatus.CANCELLED) {
+        await this.cancel(tx, order, CancelledBy.STORE, data.reason);
+      } else {
+        // "Pagar na loja": o dinheiro entra quando o cliente levanta
+        const paidAtCounter =
+          data.status === OrderStatus.COMPLETED &&
+          order.payment_method === PaymentMethod.AT_STORE &&
+          !order.paid_at;
+
+        await this.transition(
+          tx,
+          order,
+          data.status,
+          paidAtCounter ? { paid_at: new Date() } : {},
+        );
+      }
+
+      return tx.order.findUniqueOrThrow({
+        where: { id: order.id },
+        include: { ...orderInclude(store.id), user: buyerSelect },
+      });
+    });
+  }
+
+  // ============================================
+  // PAGAMENTOS (chamado pelo módulo de pagamentos)
   // ============================================
 
   /**
-   * Fecha o carrinho com a morada de entrega. O pedido fica PENDING até a loja confirmar;
-   * depois de CONFIRMED aparece aos estafetas.
+   * Pedido que o cliente pode pagar agora: é dele, é ONLINE, está à espera
+   * do pagamento e o prazo ainda não passou. O valor a cobrar é `total`
+   * (cêntimos) e o prazo é `payment_expires_at`.
    */
-  async checkout(userId: string, data: CheckoutDto) {
-    const cart = await this.prismaService.order.findFirst({
-      where: {
-        user_id: userId,
-        status: OrderStatus.CART,
-      },
-      include: { order_stores: { select: { id: true } } },
+  async getPayableOrder(userId: string, orderId: string) {
+    const order = await this.prismaService.order.findFirst({
+      where: { id: orderId, user_id: userId },
+      include: orderInclude(),
     });
 
-    if (!cart) {
-      throw new NotFoundException('Você não possui um carrinho ativo');
+    if (!order) {
+      throw new NotFoundException('Pedido não encontrado');
     }
 
-    if (cart.order_stores.length === 0) {
-      throw new BadRequestException('O carrinho está vazio');
+    if (
+      order.status !== OrderStatus.AWAITING_PAYMENT ||
+      order.payment_method !== PaymentMethod.ONLINE ||
+      !order.payment_expires_at ||
+      order.payment_expires_at <= new Date()
+    ) {
+      throw new ConflictException(
+        errorBody('order_not_payable', 'Este pedido já não está por pagar.'),
+      );
     }
 
-    return this.prismaService.order.update({
-      where: { id: cart.id },
-      data: {
-        status: OrderStatus.PENDING,
-        delivery_address: data.delivery_address.trim(),
-        delivery_latitude: data.delivery_latitude,
-        delivery_longitude: data.delivery_longitude,
-        delivery_instructions: data.delivery_instructions?.trim() || null,
-        delivery_fee_cents: deliveryFeeCents(cart.order_stores.length),
-      },
-      include: {
-        order_stores: {
-          include: {
-            store: true,
-            items: {
-              include: {
-                product: true,
-              },
-            },
-          },
-        },
-      },
-    });
+    return order;
   }
 
-  async getAllOrders(page = 1) {
-    const limit = 10;
-    const skip = (page - 1) * limit;
+  /**
+   * Pagamento confirmado pelo fornecedor (ex.: webhook do Stripe). Pode ser
+   * chamado mais de uma vez com a mesma referência.
+   *
+   * `accepted: false` quer dizer que o pedido já não esperava este pagamento
+   * (expirou ou foi cancelado entretanto, ou já estava pago): o módulo de
+   * pagamentos tem de o reembolsar.
+   */
+  async markAsPaid(
+    orderId: string,
+    paymentReference: string,
+  ): Promise<{ order: Order; accepted: boolean }> {
+    return this.prismaService.$transaction(async (tx) => {
+      const order = await this.lockOrder(tx, orderId);
 
-    const [orders, total] = await Promise.all([
-      this.prismaService.order.findMany({
-        skip,
-        take: limit,
-        orderBy: { created_at: 'desc' },
-        include: {
-          user: { omit: { password: true } },
-          order_stores: {
-            include: {
-              store: true,
-              items: {
-                include: { product: true },
-              },
-            },
-          },
-        },
-      }),
-
-      this.prismaService.order.count(),
-    ]);
-
-    // Recalculate subtotals and totals from items to ensure consistency
-    const normalized = orders.map((o) => {
-      const order = JSON.parse(JSON.stringify(o));
-
-      let orderTotal = 0;
-
-      if (order.order_stores && Array.isArray(order.order_stores)) {
-        order.order_stores = order.order_stores.map((os: any) => {
-          let subtotal = 0;
-
-          if (os.items && Array.isArray(os.items)) {
-            subtotal = os.items.reduce(
-              (sum: number, it: any) => sum + it.unit_price * it.quantity,
-              0,
-            );
-          }
-
-          orderTotal += subtotal;
-
-          return {
-            ...os,
-            subtotal,
-          };
-        });
+      if (order.payment_reference === paymentReference) {
+        return { order, accepted: order.refund_status === null };
       }
 
-      order.total = orderTotal;
+      if (order.status === OrderStatus.AWAITING_PAYMENT) {
+        await this.transition(tx, order, OrderStatus.PENDING, {
+          paid_at: new Date(),
+          payment_reference: paymentReference,
+        });
 
-      return order;
+        return { order: await this.reload(tx, order.id), accepted: true };
+      }
+
+      this.logger.warn(
+        `Pagamento ${paymentReference} chegou com o pedido ${order.id} em ${order.status}: tem de ser reembolsado.`,
+      );
+
+      // Cancelado antes de o pagamento chegar: fica registado para o reembolso
+      if (order.status === OrderStatus.CANCELLED && !order.paid_at) {
+        const updated = await tx.order.update({
+          where: { id: order.id },
+          data: {
+            paid_at: new Date(),
+            payment_reference: paymentReference,
+            refund_status: RefundStatus.PENDING,
+          },
+        });
+
+        return { order: updated, accepted: false };
+      }
+
+      return { order, accepted: false };
+    });
+  }
+
+  /** O pagamento falhou ou a sessão expirou: cancela e devolve o stock. */
+  async cancelUnpaid(
+    orderId: string,
+    reason = 'O pagamento não foi concluído.',
+  ) {
+    return this.prismaService.$transaction(async (tx) => {
+      const order = await this.lockOrder(tx, orderId);
+
+      if (order.status === OrderStatus.AWAITING_PAYMENT) {
+        await this.cancel(tx, order, CancelledBy.SYSTEM, reason);
+      }
+
+      return this.reload(tx, order.id);
+    });
+  }
+
+  /** O dinheiro de um pedido com `refund_status: PENDING` já voltou ao cliente. */
+  async markRefunded(orderId: string) {
+    await this.prismaService.order.updateMany({
+      where: { id: orderId, refund_status: RefundStatus.PENDING },
+      data: { refund_status: RefundStatus.COMPLETED },
     });
 
-    return {
-      data: normalized,
-      pagination: {
-        page,
-        limit,
-        total,
-        totalPages: Math.ceil(total / limit),
-        hasNextPage: page < Math.ceil(total / limit),
-        hasPreviousPage: page > 1,
-      },
-    };
+    return this.prismaService.order.findUniqueOrThrow({
+      where: { id: orderId },
+      include: orderInclude(),
+    });
   }
-  async findOrderById(id: string) {
-    const order = await this.prismaService.order.findUnique({
-      where: { id },
-      include: {
-        user: { omit: { password: true } },
-        order_stores: {
-          include: {
-            store: true,
-            items: {
-              include: { product: true },
-            },
-          },
-        },
+
+  // ============================================
+  // TAREFAS PERIÓDICAS
+  // ============================================
+
+  private async sweep() {
+    try {
+      await this.expireUnpaidOrders();
+      await this.autoCompleteDeliveredOrders();
+    } catch (error) {
+      this.logger.error('Falha nas tarefas periódicas dos pedidos', error);
+    }
+  }
+
+  async expireUnpaidOrders() {
+    const expired = await this.prismaService.order.findMany({
+      where: {
+        status: OrderStatus.AWAITING_PAYMENT,
+        payment_expires_at: { lt: new Date() },
+      },
+      select: { id: true },
+      take: 100,
+    });
+
+    for (const { id } of expired) {
+      await this.cancelUnpaid(id, 'O prazo para pagar terminou.');
+    }
+
+    return expired.length;
+  }
+
+  /** Envios entregues que o cliente não confirmou ao fim de N dias. */
+  async autoCompleteDeliveredOrders() {
+    const days =
+      Number(this.configService.get('ORDER_AUTO_COMPLETE_DAYS')) ||
+      DEFAULT_AUTO_COMPLETE_DAYS;
+
+    // Um pedido DELIVERED já não muda: updated_at é a hora da entrega
+    const delivered = await this.prismaService.order.findMany({
+      where: {
+        status: OrderStatus.DELIVERED,
+        updated_at: { lt: new Date(Date.now() - days * DAY_MS) },
+      },
+      take: 100,
+    });
+
+    for (const order of delivered) {
+      await this.prismaService.$transaction((tx) =>
+        this.transition(tx, order, OrderStatus.COMPLETED),
+      );
+    }
+
+    return delivered.length;
+  }
+
+  // ============================================
+  // AUXILIARES
+  // ============================================
+
+  /**
+   * Muda o estado só se ninguém o mudou entretanto (ex.: a loja a aceitar
+   * enquanto o cliente cancela) e regista-o na linha temporal.
+   */
+  private async transition(
+    tx: Prisma.TransactionClient,
+    order: Order,
+    status: OrderStatus,
+    data: Prisma.OrderUpdateManyMutationInput = {},
+  ) {
+    const { count } = await tx.order.updateMany({
+      where: { id: order.id, status: order.status },
+      data: { ...data, status },
+    });
+
+    if (count === 0) {
+      throw new ConflictException(
+        errorBody(
+          'order_changed',
+          'O pedido mudou entretanto. Atualize e tente outra vez.',
+        ),
+      );
+    }
+
+    await tx.orderStatusHistory.create({
+      data: { order_id: order.id, status },
+    });
+  }
+
+  /**
+   * Lê o pedido bloqueando a linha até ao fim da transação. O webhook e a rota
+   * de confirmação podem chegar ao mesmo tempo: o segundo espera e já vê o
+   * pedido pago, em vez de falhar.
+   */
+  private async lockOrder(tx: Prisma.TransactionClient, orderId: string) {
+    await tx.$queryRaw`SELECT id FROM orders WHERE id = ${orderId} FOR UPDATE`;
+
+    const order = await tx.order.findUnique({ where: { id: orderId } });
+
+    if (!order) {
+      throw new NotFoundException('Pedido não encontrado');
+    }
+
+    return order;
+  }
+
+  /** Cancela, devolve o stock e, se já estava pago online, pede o reembolso. */
+  private async cancel(
+    tx: Prisma.TransactionClient,
+    order: Order,
+    cancelledBy: CancelledBy,
+    reason?: string,
+  ) {
+    const refund =
+      order.payment_method === PaymentMethod.ONLINE && order.paid_at !== null;
+
+    await this.transition(tx, order, OrderStatus.CANCELLED, {
+      cancelled_by: cancelledBy,
+      cancel_reason: reason?.trim() || null,
+      refund_status: refund ? RefundStatus.PENDING : undefined,
+    });
+
+    const items = await tx.orderItem.findMany({
+      where: { order_store: { order_id: order.id } },
+      select: { product_id: true, quantity: true },
+    });
+
+    await releaseStock(tx, items);
+  }
+
+  private async findOwnOrder(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    orderId: string,
+  ) {
+    const order = await tx.order.findFirst({
+      where: {
+        id: orderId,
+        user_id: userId,
+        status: { not: OrderStatus.CART },
       },
     });
 
     if (!order) {
       throw new NotFoundException('Pedido não encontrado');
     }
+
     return order;
+  }
+
+  private async findOwnStore(userId: string) {
+    const store = await this.prismaService.store.findUnique({
+      where: { owner_id: userId },
+      select: { id: true },
+    });
+
+    if (!store) {
+      throw new NotFoundException('Você ainda não possui uma loja');
+    }
+
+    return store;
+  }
+
+  private reload(tx: Prisma.TransactionClient, orderId: string) {
+    return tx.order.findUniqueOrThrow({
+      where: { id: orderId },
+      include: orderInclude(),
+    });
+  }
+
+  private async paginate<T extends Prisma.OrderInclude>(
+    where: Prisma.OrderWhereInput,
+    include: T,
+    page: number,
+  ) {
+    const [orders, total] = await Promise.all([
+      this.prismaService.order.findMany({
+        where,
+        include,
+        skip: (page - 1) * PAGE_SIZE,
+        take: PAGE_SIZE,
+        orderBy: { created_at: 'desc' },
+      }),
+      this.prismaService.order.count({ where }),
+    ]);
+
+    const totalPages = Math.ceil(total / PAGE_SIZE);
+
+    return {
+      data: orders,
+      pagination: {
+        page,
+        limit: PAGE_SIZE,
+        total,
+        totalPages,
+        hasNextPage: page < totalPages,
+        hasPreviousPage: page > 1,
+      },
+    };
   }
 }
 
-// TODO: Implementar a função de remover item do carrinho
-// TODO: Implementar a função de atualizar quantidade do item no carrinho
-// TODO: Implementar a função de finalizar o pedido (checkout)
-// TODO: Implementar a função de listar pedidos do usuário
-// TODO: Implementar a função de listar detalhes de um pedido específico
-// TODO: Implementar a função de cancelar um pedido
-// TODO: Implementar a função de listar pedidos de uma loja (para o dono da loja)
-// TODO: Implementar a função de atualizar status do pedido (para o dono da loja)
-// TODO: Implementar a função de calcular o subtotal de cada loja e o total do pedido
 // TODO: Implementar a função de aplicar cupom de desconto ao pedido
-// TODO: Implementar a função de calcular o frete do pedido
-// TODO: Implementar a função de Transação de pagamento (integração com gateway de pagamento)
-// TODO: Implementar a função de descrementar o estoque do produto quando o pedido for finalizado
+// TODO: Implementar a função de calcular o frete do pedido (entra no total a cobrar)

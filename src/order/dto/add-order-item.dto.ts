@@ -1,11 +1,17 @@
 import { Type } from 'class-transformer';
-import { IsInt, Min, isString } from 'class-validator';
+import { IsInt, IsUUID, Min } from 'class-validator';
 
 export class AddOrderItemDto {
-  @Type(() => isString)
-  @IsInt()
+  @IsUUID()
   product_id!: string;
 
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  quantity!: number;
+}
+
+export class UpdateCartItemDto {
   @Type(() => Number)
   @IsInt()
   @Min(1)

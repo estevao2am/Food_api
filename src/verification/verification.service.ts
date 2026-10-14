@@ -16,7 +16,7 @@ const RESEND_INTERVAL_MS = 30 * 1000;
 const MAX_ATTEMPTS = 5;
 
 /**
- * Códigos de 6 dígitos de uso único (verificação do telemóvel, recuperação de password).
+ * Códigos de 6 dígitos de uso único (recuperação de password).
  * Na base de dados fica apenas um HMAC do código.
  */
 @Injectable()

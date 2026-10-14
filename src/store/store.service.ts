@@ -152,6 +152,7 @@ export class StoresService {
           },
         },
         products: {
+          where: { is_active: true },
           select: {
             id: true,
             name: true,

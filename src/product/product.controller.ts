@@ -4,7 +4,7 @@ import {
   Delete,
   Get,
   Param,
-  ParseIntPipe,
+  ParseUUIDPipe,
   Patch,
   Post,
   Query,
@@ -39,26 +39,33 @@ export class ProductController {
   }
 
   @Get(':id')
-  async findProductById(@Param('id', ParseIntPipe) id: string) {
+  async findProductById(@Param('id', ParseUUIDPipe) id: string) {
     return await this.productService.findProductById(id);
   }
 
+  // Só o dono da loja. Serve também para repor o stock.
+  @UseGuards(AuthGuard)
   @Patch(':id')
   async updateProduct(
-    @Param('id', ParseIntPipe) id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() body: UpdateProductDto,
+    @CurrentUser() user: { sub: string },
   ) {
-    return await this.productService.updateProduct(id, body);
+    return await this.productService.updateProduct(id, user.sub, body);
   }
 
+  @UseGuards(AuthGuard)
   @Delete(':id')
-  async deleteProduct(@Param('id', ParseIntPipe) id: string) {
-    return await this.productService.deleteProduct(id);
+  async deleteProduct(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: { sub: string },
+  ) {
+    return await this.productService.deleteProduct(id, user.sub);
   }
 
   @Get('store/:storeId')
   async findProductsByStoreId(
-    @Param('storeId', ParseIntPipe) storeId: string,
+    @Param('storeId', ParseUUIDPipe) storeId: string,
     @Query('page') page = '1',
   ) {
     return await this.productService.findProductsByStoreId(

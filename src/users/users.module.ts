@@ -29,6 +29,5 @@ import { VerificationModule } from '../verification/verification.module';
   ],
   controllers: [UsersController],
   providers: [UsersService, AuthTokensService],
-  exports: [AuthTokensService],
 })
 export class UsersModule {}
