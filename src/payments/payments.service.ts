@@ -18,6 +18,8 @@ import {
 import Stripe from 'stripe';
 
 import { errorBody } from '../common/http-error';
+import { normalizePhone } from '../common/validators';
+import { ConfirmPaymentDto } from './dto/payment';
 import { OrderService } from '../order/order.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { StripeService } from '../stripe/stripe.service';
@@ -32,6 +34,24 @@ const CONFIRMABLE = new Set<Stripe.PaymentIntent.Status>([
   'requires_confirmation',
   'requires_action',
 ]);
+
+// Os erros que o MB WAY devolve quando o cliente não chega a pagar
+const PAYMENT_ERRORS: Record<string, string> = {
+  payment_method_customer_decline: 'Recusou o pagamento na app MB WAY.',
+  payment_intent_payment_attempt_expired:
+    'O pedido de pagamento expirou antes de ser aprovado. Tente outra vez.',
+  payment_method_provider_decline:
+    'O pagamento foi recusado pelo MB WAY. Tente outro método.',
+  payment_method_not_available:
+    'O MB WAY não está disponível para este número. Use outro método.',
+};
+const DEFAULT_PAYMENT_ERROR =
+  'O pagamento não foi concluído. Tente outra vez ou use outro método.';
+
+type PaymentMethodParams = Pick<
+  Stripe.PaymentIntentConfirmParams,
+  'payment_method' | 'payment_method_data'
+> | null;
 
 /**
  * Cobranças dos pedidos ONLINE com PaymentIntents do Stripe.
@@ -89,16 +109,20 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Finaliza o pagamento sem esperar pelo webhook:
-   * - com `paymentMethod` (pm_… criado na app pelo Stripe), confirma-o aqui;
-   * - sem ele, a app já confirmou (Stripe.js / PaymentSheet) e só se acerta.
+   * - `payment_method` (pm_… criado na app pelo Stripe): confirma-o aqui;
+   * - `mb_way_phone`: manda o pedido para a app MB WAY do cliente, que o aprova
+   *   lá; a app vai chamando esta rota sem corpo até ficar pago ou falhar;
+   * - sem corpo: a app já confirmou (Stripe.js / PaymentSheet) e só se acerta.
    * O estado vem sempre do Stripe, nunca da app. O webhook continua a tratar
    * do mesmo pagamento se chegar depois (é idempotente).
    */
   async confirmPayment(
     userId: string,
     orderId: string,
-    paymentMethod?: string,
+    data: ConfirmPaymentDto = {},
   ) {
+    const method = this.paymentMethodParams(data);
+
     const owned = await this.prismaService.order.findFirst({
       where: { id: orderId, user_id: userId },
       select: { id: true },
@@ -110,11 +134,11 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
 
     let intent: Stripe.PaymentIntent;
 
-    if (paymentMethod) {
+    if (method) {
       const { intent: open } = await this.ensureIntent(userId, orderId);
 
       intent = CONFIRMABLE.has(open.status)
-        ? await this.confirmIntent(open.id, orderId, paymentMethod)
+        ? await this.confirmIntent(open.id, orderId, method)
         : open;
     } else {
       const payment = await this.prismaService.payment.findFirst({
@@ -143,24 +167,81 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
     }
 
     return {
-      // succeeded: pago. requires_action: a app autentica (3D Secure, MB WAY…)
-      // com o client_secret e chama esta rota outra vez. processing: espera.
-      // requires_payment_method: falhou, tente outro método.
+      // succeeded: pago (o pedido já está PENDING).
+      // requires_action: falta o cliente. Com next_action
+      //   "mb_way_await_authorization" está à espera da aprovação na app MB WAY
+      //   (a app vai chamando esta rota sem corpo); noutros casos (3D Secure)
+      //   a app autentica com o client_secret e chama esta rota outra vez.
+      // processing: espera.
+      // requires_payment_method: falhou (ver error); pode tentar outra vez.
       payment_status: intent.status,
       next_action: intent.next_action?.type ?? null,
       client_secret: intent.client_secret,
+      error:
+        intent.status === 'requires_payment_method'
+          ? this.paymentError(intent)
+          : null,
       order: await this.orderService.findOrder(userId, orderId),
+    };
+  }
+
+  /** O que a app escolheu: um pm_… criado pelo Stripe, ou MB WAY com o telemóvel. */
+  private paymentMethodParams(data: ConfirmPaymentDto): PaymentMethodParams {
+    if (data.payment_method && data.mb_way_phone) {
+      throw new BadRequestException(
+        errorBody(
+          'choose_one_method',
+          'Envie payment_method ou mb_way_phone, não os dois.',
+        ),
+      );
+    }
+
+    if (data.payment_method) {
+      return { payment_method: data.payment_method };
+    }
+
+    if (data.mb_way_phone) {
+      const phone = normalizePhone(data.mb_way_phone);
+
+      if (!phone) {
+        throw new BadRequestException(
+          errorBody(
+            'invalid_phone',
+            'Número de telemóvel inválido para MB WAY.',
+          ),
+        );
+      }
+
+      return {
+        payment_method_data: { type: 'mb_way', billing_details: { phone } },
+      };
+    }
+
+    return null;
+  }
+
+  /** Porque falhou a última tentativa, numa mensagem para o cliente. */
+  private paymentError(intent: Stripe.PaymentIntent) {
+    const code = intent.last_payment_error?.code;
+
+    if (!intent.last_payment_error) {
+      return null;
+    }
+
+    return {
+      code: code ?? 'payment_failed',
+      message: (code && PAYMENT_ERRORS[code]) ?? DEFAULT_PAYMENT_ERROR,
     };
   }
 
   private async confirmIntent(
     intentId: string,
     orderId: string,
-    paymentMethod: string,
+    method: NonNullable<PaymentMethodParams>,
   ) {
     try {
       return await this.stripe.paymentIntents.confirm(intentId, {
-        payment_method: paymentMethod,
+        ...method,
         // Métodos que saem da app (ex.: 3D Secure numa página do banco) voltam aqui
         return_url: `${this.frontendUrl()}/dashboard/orders/${orderId}`,
       });

@@ -37,8 +37,9 @@ export class PaymentsController {
 
   /**
    * Finaliza o pagamento no backend, sem esperar pelo webhook.
-   * Com `payment_method` (pm_…) confirma-o aqui; sem corpo, vai buscar o
-   * estado ao Stripe depois de a app confirmar. Pago → pedido PENDING.
+   * Com `payment_method` (pm_…) confirma-o aqui; com `mb_way_phone` manda o
+   * pedido para a app MB WAY do cliente; sem corpo, vai buscar o estado ao
+   * Stripe (serve para ir vendo se o MB WAY já foi aprovado). Pago → pedido PENDING.
    */
   @UseGuards(AuthGuard)
   @Post('orders/:orderId/confirm')
@@ -48,11 +49,7 @@ export class PaymentsController {
     @Param('orderId', ParseUUIDPipe) orderId: string,
     @Body() data: ConfirmPaymentDto,
   ) {
-    return this.paymentsService.confirmPayment(
-      user.sub,
-      orderId,
-      data?.payment_method,
-    );
+    return this.paymentsService.confirmPayment(user.sub, orderId, data);
   }
 
   // Chamado pelo Stripe, sem sessão: a assinatura prova que vem dele

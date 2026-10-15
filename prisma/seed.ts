@@ -6,7 +6,8 @@
  *   npx prisma db seed
  *
  * Contas (password Kiksi123!):
- *   cliente1..3@kiksi.test, tasca|pizzaria|sushi@kiksi.test (lojas)
+ *   cliente1..3@kiksi.test, tasca|pizzaria|sushi@kiksi.test (lojas),
+ *   hamburguer|padaria|mercado@kiksi.test (as lojas que a web e a app mostram)
  */
 import 'dotenv/config';
 
@@ -29,6 +30,8 @@ const prisma = new PrismaClient({
 const PASSWORD = 'Kiksi123!';
 const OPEN_ORDERS_TARGET = 4;
 
+const photo = (id: string) => `https://images.unsplash.com/${id}`;
+
 const STORES = [
   {
     owner: {
@@ -37,6 +40,11 @@ const STORES = [
       last_name: 'do Largo',
     },
     name: 'Tasca do Largo',
+    description: 'Petiscos e pratos do dia à portuguesa',
+    category: 'Restaurantes',
+    origin_country: 'Portugal',
+    profile_image: photo('photo-1414235077428-338989a2e8c0'),
+    cover_image: photo('photo-1555396273-367ea4eb4db5'),
     address: 'Rua da Madalena 120, Lisboa',
     latitude: 38.7123,
     longitude: -9.1355,
@@ -54,6 +62,11 @@ const STORES = [
       last_name: 'do Bairro',
     },
     name: 'Pizzaria do Bairro',
+    description: 'Pizzas no forno a lenha, feitas na hora',
+    category: 'Restaurantes',
+    origin_country: 'Portugal',
+    profile_image: photo('photo-1513104890138-7c749659a591'),
+    cover_image: photo('photo-1574071318508-1cdbab80d002'),
     address: 'Rua de São Bento 55, Lisboa',
     latitude: 38.7146,
     longitude: -9.1538,
@@ -70,6 +83,11 @@ const STORES = [
       last_name: 'do Tejo',
     },
     name: 'Sushi do Tejo',
+    description: 'Sushi fresco e cozinha japonesa',
+    category: 'Restaurantes',
+    origin_country: 'Portugal',
+    profile_image: photo('photo-1579871494447-9811cf80d66c'),
+    cover_image: photo('photo-1553621042-f6e147245754'),
     address: 'Rua dos Fanqueiros 78, Lisboa',
     latitude: 38.7098,
     longitude: -9.1368,
@@ -77,6 +95,72 @@ const STORES = [
       { name: 'Combinado 24 peças', price: 2200 },
       { name: 'Gyozas de legumes', price: 600 },
       { name: 'Molho de soja extra', price: 100 },
+    ],
+  },
+  // ---- As lojas de exemplo da web e da app (mesmos dados e fotos) ----
+  {
+    owner: {
+      email: 'hamburguer@kiksi.test',
+      first_name: 'Hambúrguer',
+      last_name: 'do Chef',
+    },
+    name: 'Hambúrguer do Chef',
+    description: 'Sabor premium artesanal com blends exclusivos',
+    category: 'Alimentação',
+    origin_country: 'Angola',
+    profile_image: photo('photo-1550547660-d9450f859349'),
+    cover_image: photo('photo-1565299624946-b28f40a0ae38'),
+    address: 'Rua da Liberdade, 120, Lisboa',
+    latitude: 38.7203,
+    longitude: -9.1456,
+    products: [
+      { name: 'Classic Burger', price: 1000, description: 'Pão brioche, carne grelhada, queijo e molho da casa.', image: photo('photo-1550547660-d9450f859349') },
+      { name: 'Artisanal Veggie', price: 890, description: 'Hambúrguer vegetariano de grão e legumes assados.', image: photo('photo-1568901346375-23c9450c58cd') },
+      { name: 'Chicken Bowl', price: 950, description: 'Frango grelhado, arroz, legumes e molho de iogurte.', image: photo('photo-1504674900247-0877df9cc836') },
+      { name: 'Batata Rústica', price: 450, description: 'Batata com casca, alecrim e flor de sal.', image: photo('photo-1573080496219-bb080dd4f877') },
+    ],
+  },
+  {
+    owner: {
+      email: 'padaria@kiksi.test',
+      first_name: 'Padaria',
+      last_name: 'Artesanal',
+    },
+    name: 'Padaria Artesanal',
+    description: 'Pão fresco diário, doces tradicionais e bolos',
+    category: 'Alimentação',
+    origin_country: 'Cabo Verde',
+    profile_image: photo('photo-1509440159596-0249088772ff'),
+    cover_image: photo('photo-1483695028939-5bb13f8648b0'),
+    address: 'Av. Almirante Reis, 45, Lisboa',
+    latitude: 38.7246,
+    longitude: -9.1346,
+    products: [
+      { name: 'Pão de Milho', price: 320, description: 'Broa de milho cozida em forno a lenha.', image: photo('photo-1509440159596-0249088772ff') },
+      { name: 'Bolo de Fubá', price: 600, description: 'Bolo caseiro de fubá, fofo e pouco doce.', image: photo('photo-1621303837174-89787a7d4729') },
+      { name: 'Broa Tradicional', price: 480, description: 'Receita tradicional com farinha de milho e centeio.', image: photo('photo-1549931319-a545dcf3bc73') },
+    ],
+  },
+  {
+    owner: {
+      email: 'mercado@kiksi.test',
+      first_name: 'Mercado',
+      last_name: 'Local',
+    },
+    name: 'Mercado Local',
+    description: 'Produtos frescos direto da sua terra natal',
+    category: 'Mercearia',
+    origin_country: 'Brasil',
+    profile_image: photo('photo-1504674900247-0877df9cc836'),
+    cover_image: photo('photo-1542838132-92c53300491e'),
+    address: 'Praça do Comércio, 8, Lisboa',
+    latitude: 38.7077,
+    longitude: -9.1365,
+    products: [
+      { name: 'Cesta de Frutas', price: 1200, description: 'Seleção de fruta da época.', image: photo('photo-1610832958506-aa56368176cf') },
+      { name: 'Feijoada Pronta', price: 990, description: 'Feijoada completa, pronta a aquecer.', image: photo('photo-1544025162-d76694265947') },
+      { name: 'Farofa Artesanal', price: 350, description: 'Farofa torrada com manteiga e bacon.', image: photo('photo-1596797038530-2c107229654b') },
+      { name: 'Doce de Leite', price: 520, description: 'Doce de leite cremoso, feito em tacho.', image: photo('photo-1587049352846-4a222e784d38') },
     ],
   },
 ] as const;
@@ -193,14 +277,20 @@ async function main() {
         address: s.address,
         latitude: s.latitude,
         longitude: s.longitude,
+        description: s.description,
+        profile_image: s.profile_image,
+        cover_image: s.cover_image,
       },
       create: {
         name: s.name,
+        description: s.description,
         address: s.address,
         latitude: s.latitude,
         longitude: s.longitude,
-        category: 'Restaurantes',
-        origin_country: 'Portugal',
+        category: s.category,
+        origin_country: s.origin_country,
+        profile_image: s.profile_image,
+        cover_image: s.cover_image,
         owner_id: owner.id,
       },
     });
@@ -214,7 +304,8 @@ async function main() {
         (await prisma.product.create({
           data: {
             name: p.name,
-            description: p.name,
+            description: 'description' in p ? p.description : p.name,
+            image_url: 'image' in p ? p.image : null,
             price: p.price,
             stock: 1000,
             store_id: store.id,
