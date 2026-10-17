@@ -43,6 +43,11 @@ JWT_SECRET=your_jwt_secret
 CLOUDINARY_CLOUD_NAME=your_cloud_name
 CLOUDINARY_API_KEY=your_api_key
 CLOUDINARY_API_SECRET=your_api_secret
+STRIPE_SECRET_KEY=sk_test_...
+STRIPE_WEBHOOK_SECRET=whsec_...
+FRONTEND_URL=http://localhost:3000
+PLATFORM_FEE_PERCENT=5
+DELIVERY_FEE_CENTS=399
 ```
 
 3. Generate Prisma client
@@ -95,7 +100,8 @@ Cart
 - `POST /order/cart/item` - `{ product_id, quantity }` adds to what is already there
 - `PATCH /order/cart/item/:productId` - `{ quantity }`
 - `DELETE /order/cart/item/:productId`
-- `POST /order/checkout` - `{ store_id, delivery_mode: SHIPPING|PICKUP, payment_method: ONLINE|AT_STORE, delivery_address? (shipping), delivery_latitude?, delivery_longitude?, delivery_instructions?, expected_total? }`. Fails with `out_of_stock` (409) or, when `expected_total` no longer matches, `price_changed` (409)
+- `GET /order/shipping-fee` - Fixed server-configured shipping fee in cents; default is €3.99
+- `POST /order/checkout` - `{ store_id, delivery_mode: SHIPPING|PICKUP, payment_method: ONLINE|AT_STORE, delivery_address? (shipping), delivery_latitude?, delivery_longitude?, delivery_instructions?, pickup_at? (pickup), expected_total? }`. Fails with `out_of_stock` (409) or, when `expected_total` no longer matches, `price_changed` (409). Shipping fee is added by the API and is never accepted from the client.
 
 Customer
 - `GET /order?status=&page=` - My orders
@@ -113,6 +119,8 @@ Unpaid orders are cancelled after `ORDER_PAYMENT_TIMEOUT_MINUTES` (default 30).
 
 `ONLINE` orders are charged with Stripe PaymentIntents, in euros. Each attempt is stored in the `payments` table.
 
+Seller payouts use Stripe Connect Express. The platform retains the configured 5% commission on product value; the fixed shipping fee is retained separately by the platform to cover delivery. The seller's connected account receives the remaining 95% of product value. Pickup orders have no shipping fee. Cancelling a successful payment reverses the seller transfer and refunds the platform fee. Each payment row records the split it was charged with (`platform_fee`, `seller_amount`, `destination_account`).
+
 - `POST /payments/orders/:orderId` - Start (or resume) paying an `AWAITING_PAYMENT` order. Returns `{ payment_id, client_secret, amount, currency, expires_at }`: pass `client_secret` to the Payment Element (web, `stripe.confirmPayment`) or the PaymentSheet (mobile). Calling it again returns the same PaymentIntent
 - `POST /payments/orders/:orderId/confirm` - Finish the payment in the backend, without waiting for the webhook. `{ payment_method: "pm_…" }` (created by Stripe in the app; `pm_card_visa` in test mode) confirms it here; with no body it only fetches the state from Stripe after the app confirmed. `{ mb_way_phone: "912345678" }` sends the payment request to the customer's MB WAY app. Returns `{ payment_status, next_action, client_secret, error, order }`: `succeeded` → order is `PENDING`; `requires_action` with `next_action: "mb_way_await_authorization"` → waiting for the customer to approve in the MB WAY app (call this again with no body every few seconds); other `requires_action` → the app authenticates (3D Secure) with `client_secret` and calls this again; `requires_payment_method` → the attempt failed, `error.message` says why (declined in the app, expired…) and the customer can try again. Declined card → `402 payment_declined`. MB WAY test numbers: `+351911111112` approves after ~30 s, `+351911111116` declines, `+351911111115` expires, any other number approves at once
 - `POST /payments/webhook` - Called by Stripe (checks the `stripe-signature` header). Subscribe to `payment_intent.succeeded`, `payment_intent.canceled`, `charge.refunded` and `refund.failed`
@@ -121,6 +129,25 @@ When the payment succeeds, the webhook moves the order to `PENDING` (the store s
 - cancels open PaymentIntents of orders that are no longer payable (expired or cancelled), so they can't be paid anymore;
 - refunds paid orders that were cancelled (`refund_status: PENDING` → `COMPLETED`);
 - refunds payments that arrive for an order that no longer expected them (paid after it expired).
+
+Seller wallet (Coentros wallet; Stripe stays behind the scenes, see `WalletService`)
+- `GET /payments/connect/account` - Activation status: `{ connected, transfers_enabled, payouts_enabled, requirements_due, platform_fee_percent }`; `requirements_due: 0` on a wallet that isn't active yet means Stripe is still verifying
+- `POST /payments/connect/account-link` - Create or resume the Stripe-hosted verification of the store and its bank account; redirect the seller to the returned `url`. Stripe errors return `502 wallet_activation_failed` (the Stripe message is in the API log)
+- `POST /payments/connect/bank-account-link` - Stripe-hosted page to change the payout bank account (Express accounts can't change it through the API)
+- `GET /payments/connect/wallet` - `{ available_cents, instant_available_cents, instant_fee_rate, clearing_cents, clearing_available_on, pending_cents, pending_orders, platform_fee_percent, bank_account: { bank_name, last4, instant } | null, movements }`. `movements` mixes sales (`kind: "sale"`, with `gross_cents`, `commission_cents`, `net_cents` and `status: pending|available|refunded`) and withdrawals (`kind: "withdrawal"`, `method: standard|instant`, Stripe payout status), newest first
+- `POST /payments/connect/payout` - `{ amount_cents, request_id, method? }`; withdraws to the bank account. `method: "standard"` (default, free, 1–2 business days) uses `available_cents`; `method: "instant"` (arrives in minutes, minimum €0.40) uses `instant_available_cents`. Repeating a `request_id` returns the same withdrawal. Above the balance → `409 insufficient_available_balance`; instant to a bank account that doesn't support it → `409 instant_unavailable`; below €0.40 → `409 instant_minimum`; refused by Stripe → `409 payout_failed`
+
+Balances:
+- `pending_cents`: net of paid online sales whose order is still in progress;
+- available: net of completed orders (the customer confirmed, or `ORDER_AUTO_COMPLETE_DAYS` passed) minus everything withdrawn, but never more than Stripe has actually released;
+- `clearing_cents`: completed sales that Stripe hasn't released yet (7 days after payment for Portuguese accounts); `clearing_available_on` is the first release date;
+- `instant_available_cents`: what an instant payout can send now, including clearing sales (card and MB WAY funds are instantly available in Stripe), still capped by completed orders. Stripe charges the platform 1% per instant payout; to pass a fee to the store, set it in Stripe's Platform Pricing Tool (Connect settings), and the wallet uses `instant_available.net_available`, so `instant_fee_rate` shows it.
+
+Store accounts are created with Accounts v2 (`/v2/core/accounts`; Stripe rejects creating new Connect accounts with v1): `recipient` configuration with `stripe_balance.stripe_transfers`, Express dashboard, and the platform as `fees_collector` and `losses_collector` (Stripe's recommendation for destination charges). Status comes from the v2 account (`stripe_transfers` and `payouts` capabilities, requirements awaiting the user). The onboarding link, balance, payouts, bank account and Express dashboard link use v1 endpoints, which accept v2 account ids; the v2 account link is rejected in test mode for recipient accounts.
+
+Withdrawals are serialized per store with a Postgres advisory lock, so two requests can't spend the same balance. Connected accounts use a manual payout schedule (Balance Settings API), so sales stay in the seller's Stripe balance until they withdraw from the wallet. It's set when the account is created and checked again before every wallet read or payout. Stripe requires manual balances to be paid out within 90 days (Portugal). Withdrawals go to a bank account (IBAN); Stripe doesn't pay out to MB WAY.
+
+The store must complete Stripe onboarding and enable both charges and payouts before checkout payments or withdrawals can succeed. Configure `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, and `FRONTEND_URL` for the real deployment. `PLATFORM_FEE_PERCENT` defaults to `5`; `DELIVERY_FEE_CENTS` defaults to `399` (€3.99). Apply Prisma migrations before deploying the API.
 
 Payment methods (card, MB WAY…) are turned on in the Stripe Dashboard. Avoid methods that take days to confirm (e.g. Multibanco) unless you raise `ORDER_PAYMENT_TIMEOUT_MINUTES`.
 
@@ -143,11 +170,11 @@ Creates three stores in Lisbon (with coordinates), customers and up to 4 `PENDIN
 
 ### Stores
 
-- `POST /store` - Create a store for the authenticated user
-- `GET /store` - List stores
+- `POST /store` - Create a store for the authenticated user (multipart: fields + `profile_image`, `cover_image`)
+- `GET /store?page=&limit=` - List stores, newest first (`limit` default 30, max 50)
+- `GET /store/me` - The authenticated user's store
 - `GET /store/:id` - Get store by id
-- `PATCH /store/:id` - Update a store
-- `DELETE /store/:id` - Delete a store
+- `PATCH /store` - Update the authenticated user's store (each user has one). Multipart like `POST /store`; only the fields sent change. `name`, `category`, `origin_country`, `description`, `address`, `latitude`, `longitude`; an empty `description`/`address` clears it; new `profile_image`/`cover_image` files replace the old ones. Returns the store like `GET /store/me`
 
 ### Categories
 
@@ -160,9 +187,9 @@ Creates three stores in Lisbon (with coordinates), customers and up to 4 `PENDIN
 ### Products
 
 - `POST /product` - Create a product with image upload (`price` in cents, `stock`)
-- `GET /product` - List products
+- `GET /product?page=&limit=&q=` - List active products, newest first. `limit` default 10, max 50; `q` searches name and description (case-insensitive). Returns `{ data, pagination: { page, limit, total, totalPages, hasNextPage, hasPreviousPage } }`
 - `GET /product/:id` - Get product by id
-- `GET /product/store/:storeId` - List a store's products
+- `GET /product/store/:storeId?page=&limit=&q=` - List a store's products (same parameters)
 - `PATCH /product/:id` - Update a product, including `stock` (store owner only)
 - `DELETE /product/:id` - Deactivate a product (store owner only). Past orders keep pointing to it; it leaves listings and carts
 

@@ -13,7 +13,9 @@ export class CategoryService {
   }
 
   async findAllCategories() {
-    return await this.prismaService.category.findMany();
+    return await this.prismaService.category.findMany({
+      orderBy: { name: 'asc' },
+    });
   }
 
   async findCategoryById(id: string) {

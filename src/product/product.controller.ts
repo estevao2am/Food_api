@@ -13,7 +13,11 @@ import {
   UseInterceptors,
 } from '@nestjs/common';
 import { ProductService } from './product.service';
-import { CreateProductDto, UpdateProductDto } from './dto/product';
+import {
+  CreateProductDto,
+  ListProductsQueryDto,
+  UpdateProductDto,
+} from './dto/product';
 import { CurrentUser } from '../users/decorator/current-user.decorator';
 import { AuthGuard } from '../users/auth.guard';
 import { FileInterceptor } from '@nestjs/platform-express';
@@ -28,14 +32,15 @@ export class ProductController {
   @UseInterceptors(FileInterceptor('image', multerConfig))
   async createProduct(
     @Body() data: CreateProductDto,
-    @UploadedFile() file: Express.Multer.File,
+    @UploadedFile() file: Express.Multer.File | undefined,
     @CurrentUser() user: { sub: string },
   ) {
     return this.productService.createProduct(data, user.sub, file);
   }
+  // ?page=&limit= (até 50) &q= (pesquisa no nome e na descrição)
   @Get()
-  async findAllProducts(@Query('page') page = '1') {
-    return this.productService.findAllProducts(Number(page));
+  async findAllProducts(@Query() query: ListProductsQueryDto) {
+    return this.productService.findAllProducts(query);
   }
 
   @Get(':id')
@@ -46,12 +51,14 @@ export class ProductController {
   // Só o dono da loja. Serve também para repor o stock.
   @UseGuards(AuthGuard)
   @Patch(':id')
+  @UseInterceptors(FileInterceptor('image', multerConfig))
   async updateProduct(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() body: UpdateProductDto,
     @CurrentUser() user: { sub: string },
+    @UploadedFile() file?: Express.Multer.File,
   ) {
-    return await this.productService.updateProduct(id, user.sub, body);
+    return await this.productService.updateProduct(id, user.sub, body, file);
   }
 
   @UseGuards(AuthGuard)
@@ -66,11 +73,8 @@ export class ProductController {
   @Get('store/:storeId')
   async findProductsByStoreId(
     @Param('storeId', ParseUUIDPipe) storeId: string,
-    @Query('page') page = '1',
+    @Query() query: ListProductsQueryDto,
   ) {
-    return await this.productService.findProductsByStoreId(
-      storeId,
-      Number(page),
-    );
+    return await this.productService.findProductsByStoreId(storeId, query);
   }
 }

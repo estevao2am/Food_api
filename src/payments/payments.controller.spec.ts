@@ -1,6 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { PaymentsController } from './payments.controller';
 import { PaymentsService } from './payments.service';
+import { WalletService } from './wallet.service';
 import { AuthGuard } from '../users/auth.guard';
 
 describe('PaymentsController', () => {
@@ -9,7 +10,10 @@ describe('PaymentsController', () => {
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       controllers: [PaymentsController],
-      providers: [{ provide: PaymentsService, useValue: {} }],
+      providers: [
+        { provide: PaymentsService, useValue: {} },
+        { provide: WalletService, useValue: {} },
+      ],
     })
       .overrideGuard(AuthGuard)
       .useValue({ canActivate: () => true })

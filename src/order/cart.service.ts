@@ -160,6 +160,7 @@ export class CartService {
   async checkout(userId: string, data: CheckoutDto) {
     const shipping = data.delivery_mode === DeliveryMode.SHIPPING;
     const online = data.payment_method === PaymentMethod.ONLINE;
+    const deliveryFee = shipping ? this.deliveryFeeCents() : 0;
 
     if (!online && shipping) {
       throw new BadRequestException(
@@ -214,14 +215,16 @@ export class CartService {
       const status = online
         ? OrderStatus.AWAITING_PAYMENT
         : OrderStatus.PENDING;
+      const total = orderStore.subtotal + deliveryFee;
 
       const order = await tx.order.create({
         data: {
           user_id: userId,
           status,
-          total: orderStore.subtotal,
+          total,
           delivery_mode: data.delivery_mode,
           payment_method: data.payment_method,
+          pickup_at: data.pickup_at ? new Date(data.pickup_at) : null,
           delivery_address: shipping ? data.delivery_address!.trim() : null,
           delivery_latitude: shipping ? data.delivery_latitude : null,
           delivery_longitude: shipping ? data.delivery_longitude : null,
@@ -236,7 +239,7 @@ export class CartService {
       // Os itens desta loja passam do carrinho para o pedido
       await tx.orderStore.update({
         where: { id: orderStore.id },
-        data: { order_id: order.id },
+        data: { order_id: order.id, delivery_fee: deliveryFee },
       });
       await recalculateOrderTotals(tx, cart.id);
 
@@ -245,6 +248,10 @@ export class CartService {
         include: orderInclude(),
       });
     });
+  }
+
+  deliveryFee() {
+    return this.deliveryFeeCents();
   }
 
   // ============================================
@@ -346,5 +353,13 @@ export class CartService {
       Number(this.configService.get('ORDER_PAYMENT_TIMEOUT_MINUTES')) ||
       DEFAULT_PAYMENT_TIMEOUT_MINUTES
     );
+  }
+
+  private deliveryFeeCents() {
+    const fee = Number(this.configService.get('DELIVERY_FEE_CENTS') ?? 399);
+    if (!Number.isSafeInteger(fee) || fee < 0) {
+      throw new Error('DELIVERY_FEE_CENTS tem de ser um inteiro não negativo.');
+    }
+    return fee;
   }
 }

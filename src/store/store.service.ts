@@ -6,9 +6,9 @@ import {
 
 import { Readable } from 'node:stream';
 import { ConfigService } from '@nestjs/config';
-import { v2 as cloudinary } from 'cloudinary';
+import { v2 as cloudinary, UploadApiResponse } from 'cloudinary';
 import { PrismaService } from '../prisma/prisma.service';
-import { CreateStoreDto } from './dto/store';
+import { CreateStoreDto, UpdateStoreDto } from './dto/store';
 
 @Injectable()
 export class StoresService {
@@ -44,35 +44,12 @@ export class StoresService {
     let profileUrl: string | undefined;
     let coverUrl: string | undefined;
 
-    const uploadFile = async (
-      file: Express.Multer.File,
-      publicIdSuffix: string,
-    ) => {
-      const result = await new Promise<any>((resolve, reject) => {
-        const uploadStream = cloudinary.uploader.upload_stream(
-          {
-            folder: 'stores',
-            resource_type: 'image',
-            public_id: `${Date.now()}-${publicIdSuffix}`,
-          },
-          (error, res) => {
-            if (error) return reject(new Error(error.message));
-            resolve(res);
-          },
-        );
-
-        Readable.from(file.buffer).pipe(uploadStream);
-      });
-
-      return result.secure_url as string;
-    };
-
     if (files?.profile_image && files.profile_image[0]) {
-      profileUrl = await uploadFile(files.profile_image[0], 'profile');
+      profileUrl = await this.uploadImage(files.profile_image[0], 'profile');
     }
 
     if (files?.cover_image && files.cover_image[0]) {
-      coverUrl = await uploadFile(files.cover_image[0], 'cover');
+      coverUrl = await this.uploadImage(files.cover_image[0], 'cover');
     }
 
     return this.prismaService.store.create({
@@ -136,6 +113,45 @@ export class StoresService {
     return store;
   }
 
+  async findAllStores(page = 1, requestedLimit = 30) {
+    const limit = Math.min(Math.max(Math.trunc(requestedLimit) || 30, 1), 50);
+    const safePage = Number.isInteger(page) && page > 0 ? page : 1;
+    const [stores, total] = await Promise.all([
+      this.prismaService.store.findMany({
+        skip: (safePage - 1) * limit,
+        take: limit,
+        orderBy: { created_at: 'desc' },
+        select: {
+          id: true,
+          name: true,
+          description: true,
+          category: true,
+          origin_country: true,
+          address: true,
+          profile_image: true,
+          cover_image: true,
+          latitude: true,
+          longitude: true,
+          created_at: true,
+        },
+      }),
+      this.prismaService.store.count(),
+    ]);
+    const totalPages = Math.ceil(total / limit);
+
+    return {
+      data: stores,
+      pagination: {
+        page: safePage,
+        limit,
+        total,
+        totalPages,
+        hasNextPage: safePage < totalPages,
+        hasPreviousPage: safePage > 1,
+      },
+    };
+  }
+
   async findMyStore(userId: string) {
     const store = await this.prismaService.store.findUnique({
       where: {
@@ -170,5 +186,77 @@ export class StoresService {
     }
 
     return store;
+  }
+
+  /**
+   * Edita a loja de quem tem a sessão. Só muda o que vier; imagens novas
+   * substituem as antigas. Devolve a loja como o GET /store/me.
+   */
+  async updateMyStore(
+    userId: string,
+    data: UpdateStoreDto,
+    files?: {
+      profile_image?: Express.Multer.File[];
+      cover_image?: Express.Multer.File[];
+    },
+  ) {
+    const store = await this.prismaService.store.findUnique({
+      where: { owner_id: userId },
+      select: { id: true },
+    });
+
+    if (!store) {
+      throw new NotFoundException('Você ainda não possui uma loja');
+    }
+
+    const profileImage = files?.profile_image?.[0]
+      ? await this.uploadImage(files.profile_image[0], 'profile')
+      : undefined;
+    const coverImage = files?.cover_image?.[0]
+      ? await this.uploadImage(files.cover_image[0], 'cover')
+      : undefined;
+
+    // undefined = não mexe; texto vazio = apaga
+    const optionalText = (value?: string) =>
+      value === undefined ? undefined : value || null;
+
+    await this.prismaService.store.update({
+      where: { id: store.id },
+      data: {
+        name: data.name,
+        category: data.category,
+        origin_country: data.origin_country,
+        description: optionalText(data.description),
+        address: optionalText(data.address),
+        latitude: data.latitude,
+        longitude: data.longitude,
+        profile_image: profileImage,
+        cover_image: coverImage,
+      },
+    });
+
+    return this.findMyStore(userId);
+  }
+
+  private async uploadImage(file: Express.Multer.File, publicIdSuffix: string) {
+    const result = await new Promise<UploadApiResponse>((resolve, reject) => {
+      const uploadStream = cloudinary.uploader.upload_stream(
+        {
+          folder: 'stores',
+          resource_type: 'image',
+          public_id: `${Date.now()}-${publicIdSuffix}`,
+        },
+        (error, res) => {
+          if (error || !res) {
+            return reject(new Error(error?.message ?? 'Upload sem resposta'));
+          }
+          resolve(res);
+        },
+      );
+
+      Readable.from(file.buffer).pipe(uploadStream);
+    });
+
+    return result.secure_url;
   }
 }

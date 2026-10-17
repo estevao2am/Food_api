@@ -3,15 +3,23 @@ import {
   ForbiddenException,
   Injectable,
   InternalServerErrorException,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Readable } from 'node:stream';
 import { PrismaService } from '../prisma/prisma.service';
-import { CreateProductDto, UpdateProductDto } from './dto/product';
+import { Prisma } from '@prisma/client';
+import {
+  CreateProductDto,
+  ListProductsQueryDto,
+  UpdateProductDto,
+} from './dto/product';
 import { v2 as cloudinary } from 'cloudinary';
 @Injectable()
 export class ProductService {
+  private readonly logger = new Logger(ProductService.name);
+
   constructor(
     private readonly prismaService: PrismaService,
     private readonly configService: ConfigService,
@@ -26,7 +34,7 @@ export class ProductService {
   async createProduct(
     data: CreateProductDto,
     userId: string,
-    file: Express.Multer.File,
+    file?: Express.Multer.File,
   ) {
     // Verifica se o usuário possui uma loja
     const store = await this.prismaService.store.findUnique({
@@ -52,43 +60,7 @@ export class ProductService {
       throw new BadRequestException('Categoria não encontrada');
     }
 
-    // Verifica se recebeu imagem
-    if (!file) {
-      throw new BadRequestException('A imagem do produto é obrigatória');
-    }
-
-    // Upload para o Cloudinary
-    let imageUrl: string;
-
-    try {
-      const result = await new Promise<any>((resolve, reject) => {
-        const uploadStream = cloudinary.uploader.upload_stream(
-          {
-            folder: 'products',
-            resource_type: 'image',
-            public_id: `${Date.now()}-${file.originalname
-              .split('.')[0]
-              .replace(/[^a-zA-Z0-9-_]/g, '')}`,
-          },
-          (error, result) => {
-            if (error) {
-              reject(error);
-              return;
-            }
-
-            resolve(result);
-          },
-        );
-
-        Readable.from(file.buffer).pipe(uploadStream);
-      });
-
-      imageUrl = result.secure_url;
-    } catch (error) {
-      console.error('Cloudinary error:', error);
-
-      throw new InternalServerErrorException('Erro ao fazer upload da imagem');
-    }
+    const imageUrl = file ? await this.uploadImage(file) : data.image_url;
 
     // Cria o produto
     return this.prismaService.product.create({
@@ -97,7 +69,7 @@ export class ProductService {
         description: data.description,
         price: data.price,
         stock: data.stock ?? 0,
-        image_url: imageUrl,
+        image_url: imageUrl ?? null,
 
         store: {
           connect: {
@@ -111,43 +83,18 @@ export class ProductService {
           },
         },
       },
+      include: { category: { select: { name: true } } },
     });
   }
 
-  async findAllProducts(page = 1) {
-    const limit = 10;
-
-    const skip = (page - 1) * limit;
-
-    const [products, total] = await Promise.all([
-      this.prismaService.product.findMany({
-        where: { is_active: true },
-        skip,
-        take: limit,
-        orderBy: {
-          created_at: 'desc',
-        },
-      }),
-
-      this.prismaService.product.count({ where: { is_active: true } }),
-    ]);
-
-    return {
-      data: products,
-      pagination: {
-        page,
-        limit,
-        total,
-        totalPages: Math.ceil(total / limit),
-        hasNextPage: page < Math.ceil(total / limit),
-        hasPreviousPage: page > 1,
-      },
-    };
+  async findAllProducts(query: ListProductsQueryDto) {
+    return this.listProducts({ is_active: true }, query);
   }
 
   async findProductById(id: string) {
     const product = await this.prismaService.product.findUnique({
       where: { id },
+      include: { category: { select: { name: true } } },
     });
 
     if (!product || !product.is_active) {
@@ -157,7 +104,12 @@ export class ProductService {
     return product;
   }
 
-  async updateProduct(id: string, userId: string, data: UpdateProductDto) {
+  async updateProduct(
+    id: string,
+    userId: string,
+    data: UpdateProductDto,
+    file?: Express.Multer.File,
+  ) {
     await this.findOwnProduct(id, userId);
 
     if (data.category_id) {
@@ -170,9 +122,11 @@ export class ProductService {
       }
     }
 
+    const imageUrl = file ? await this.uploadImage(file) : data.image_url;
     return await this.prismaService.product.update({
       where: { id },
-      data,
+      data: { ...data, image_url: imageUrl },
+      include: { category: { select: { name: true } } },
     });
   }
 
@@ -206,7 +160,7 @@ export class ProductService {
     return product;
   }
 
-  async findProductsByStoreId(storeId: string, page = 1) {
+  async findProductsByStoreId(storeId: string, query: ListProductsQueryDto) {
     const store = await this.prismaService.store.findUnique({
       where: { id: storeId },
     });
@@ -215,23 +169,38 @@ export class ProductService {
       throw new NotFoundException('Store not found');
     }
 
-    const limit = 10;
-    const skip = (page - 1) * limit;
+    return this.listProducts({ store_id: storeId, is_active: true }, query);
+  }
+
+  /** Uma página de produtos, os mais recentes primeiro. */
+  private async listProducts(
+    where: Prisma.ProductWhereInput,
+    { page, limit, q }: ListProductsQueryDto,
+  ) {
+    const search = q?.trim();
+    const filter: Prisma.ProductWhereInput = search
+      ? {
+          ...where,
+          OR: [
+            { name: { contains: search, mode: 'insensitive' } },
+            { description: { contains: search, mode: 'insensitive' } },
+          ],
+        }
+      : where;
 
     const [products, total] = await Promise.all([
       this.prismaService.product.findMany({
-        where: { store_id: storeId, is_active: true },
-        skip,
+        where: filter,
+        include: { category: { select: { name: true } } },
+        skip: (page - 1) * limit,
         take: limit,
-        orderBy: {
-          created_at: 'desc',
-        },
+        // O id desempata: sem ele, produtos com a mesma data podiam
+        // repetir-se ou faltar entre páginas
+        orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
       }),
-
-      this.prismaService.product.count({
-        where: { store_id: storeId, is_active: true },
-      }),
+      this.prismaService.product.count({ where: filter }),
     ]);
+    const totalPages = Math.ceil(total / limit);
 
     return {
       data: products,
@@ -239,10 +208,50 @@ export class ProductService {
         page,
         limit,
         total,
-        totalPages: Math.ceil(total / limit),
-        hasNextPage: page < Math.ceil(total / limit),
+        totalPages,
+        hasNextPage: page < totalPages,
         hasPreviousPage: page > 1,
       },
     };
+  }
+
+  private async uploadImage(file: Express.Multer.File) {
+    try {
+      const result = await new Promise<{ secure_url: string }>(
+        (resolve, reject) => {
+          const uploadStream = cloudinary.uploader.upload_stream(
+            {
+              folder: 'products',
+              resource_type: 'image',
+              public_id: `${Date.now()}-${file.originalname
+                .split('.')[0]
+                .replace(/[^a-zA-Z0-9-_]/g, '')}`,
+            },
+            (error, uploaded) => {
+              if (error) {
+                reject(new Error(error.message));
+                return;
+              }
+              if (!uploaded) {
+                reject(
+                  new Error('O Cloudinary não devolveu a imagem enviada.'),
+                );
+                return;
+              }
+              resolve(uploaded);
+            },
+          );
+
+          Readable.from(file.buffer).pipe(uploadStream);
+        },
+      );
+      return result.secure_url;
+    } catch (error) {
+      this.logger.error(
+        'Erro ao fazer upload da imagem do produto',
+        error instanceof Error ? error.stack : String(error),
+      );
+      throw new InternalServerErrorException('Erro ao fazer upload da imagem');
+    }
   }
 }

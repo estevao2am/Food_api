@@ -97,6 +97,8 @@ model Store {
 
   owner User @relation(fields: [owner_id], references: [id], onDelete: Cascade)
 
+  stripe_account_id String? @unique
+
   products Product[]
 
   // Os pedidos desta loja, que podem estar em diferentes status (carrinho, pendente, pago, etc.)
@@ -175,7 +177,7 @@ model Order {
 
   user User @relation(fields: [user_id], references: [id])
 
-  // Soma dos subtotais das lojas, em cêntimos. É o valor a cobrar.
+  // Soma dos produtos e portes, em cêntimos. É o valor a cobrar.
   total Int @default(0)
 
   status OrderStatus @default(CART)
@@ -189,6 +191,7 @@ model Order {
   // Definidos no checkout
   delivery_mode  DeliveryMode?
   payment_method PaymentMethod?
+  pickup_at      DateTime?
 
   // Entrega (obrigatória no envio; no levantamento é a morada da loja)
   delivery_address      String?
@@ -238,6 +241,15 @@ model Payment {
   amount   Int
   currency String
 
+  // Divisão da cobrança, registada ao criá-la (em cêntimos): a comissão da
+  // plataforma sobre os produtos e o que vai para a conta Stripe da loja.
+  // Os portes são o resto (amount - platform_fee - seller_amount).
+  platform_fee  Int @default(0)
+  seller_amount Int @default(0)
+
+  // Conta Stripe Connect da loja que recebe; null nos pagamentos sem divisão
+  destination_account String?
+
   status PaymentStatus @default(PENDING)
 
   created_at DateTime @default(now())
@@ -245,6 +257,7 @@ model Payment {
 
   @@index([order_id])
   @@index([status])
+  @@index([destination_account])
   @@map("payments")
 }
 
@@ -282,8 +295,11 @@ model OrderStore {
 
   store Store @relation(fields: [store_id], references: [id])
 
-  // Em cêntimos: é o que a loja recebe
+  // Em cêntimos, antes da comissão da plataforma.
   subtotal Int @default(0)
+
+  // Em cêntimos; fica para a plataforma pagar a transportadora.
+  delivery_fee Int @default(0)
 
   items OrderItem[]
 

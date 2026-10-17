@@ -48,6 +48,11 @@ export class OrderController {
     return this.cartService.getMyCart(user.sub);
   }
 
+  @Get('shipping-fee')
+  getShippingFee() {
+    return { delivery_fee: this.cartService.deliveryFee() };
+  }
+
   @Delete('cart')
   async clearCart(@CurrentUser() user: { sub: string }) {
     return this.cartService.clearCart(user.sub);

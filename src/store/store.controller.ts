@@ -1,9 +1,13 @@
 import {
   Body,
+  DefaultValuePipe,
   Controller,
   Get,
   Param,
+  ParseIntPipe,
+  Patch,
   Post,
+  Query,
   UseGuards,
   UploadedFiles,
   UseInterceptors,
@@ -13,7 +17,17 @@ import { multerConfig } from '../config/multer';
 import { StoresService } from './store.service';
 import { AuthGuard } from '../users/auth.guard';
 import { CurrentUser } from '../users/decorator/current-user.decorator';
-import { CreateStoreDto } from './dto/store';
+import { CreateStoreDto, UpdateStoreDto } from './dto/store';
+
+// Logótipo e capa da loja (multipart), na criação e na edição
+const storeImages = () =>
+  FileFieldsInterceptor(
+    [
+      { name: 'profile_image', maxCount: 1 },
+      { name: 'cover_image', maxCount: 1 },
+    ],
+    multerConfig,
+  );
 
 @Controller('store')
 export class StoresController {
@@ -24,15 +38,7 @@ export class StoresController {
    */
   @UseGuards(AuthGuard)
   @Post()
-  @UseInterceptors(
-    FileFieldsInterceptor(
-      [
-        { name: 'profile_image', maxCount: 1 },
-        { name: 'cover_image', maxCount: 1 },
-      ],
-      multerConfig,
-    ),
-  )
+  @UseInterceptors(storeImages())
   async createStore(
     @Body() data: CreateStoreDto,
     @UploadedFiles()
@@ -52,6 +58,33 @@ export class StoresController {
   @Get('me')
   async myStore(@CurrentUser() user: { sub: string }) {
     return this.storesService.findMyStore(user.sub);
+  }
+
+  /**
+   * Editar a loja do usuário autenticado (cada usuário tem uma só loja).
+   * Multipart como no POST; só muda o que vier.
+   */
+  @UseGuards(AuthGuard)
+  @Patch()
+  @UseInterceptors(storeImages())
+  async updateMyStore(
+    @Body() data: UpdateStoreDto,
+    @UploadedFiles()
+    files: {
+      profile_image?: Express.Multer.File[];
+      cover_image?: Express.Multer.File[];
+    },
+    @CurrentUser() user: { sub: string },
+  ) {
+    return this.storesService.updateMyStore(user.sub, data, files);
+  }
+
+  @Get()
+  async findAll(
+    @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number,
+    @Query('limit', new DefaultValuePipe(30), ParseIntPipe) limit: number,
+  ) {
+    return this.storesService.findAllStores(page, limit);
   }
 
   /**

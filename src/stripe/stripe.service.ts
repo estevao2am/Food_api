@@ -20,6 +20,16 @@ export class StripeService {
       );
     }
 
+    // Em live, o Stripe só aceita links de retorno em HTTPS (ativação das carteiras)
+    if (
+      secretKey.includes('_live_') &&
+      !process.env.FRONTEND_URL?.startsWith('https://')
+    ) {
+      this.logger.warn(
+        'Chave Stripe live com FRONTEND_URL sem https: o Stripe vai recusar os links de ativação das carteiras.',
+      );
+    }
+
     this.stripe = new Stripe(secretKey);
   }
 

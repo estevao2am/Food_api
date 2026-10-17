@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   HttpException,
   HttpStatus,
   Injectable,
@@ -19,7 +20,9 @@ import Stripe from 'stripe';
 
 import { errorBody } from '../common/http-error';
 import { normalizePhone } from '../common/validators';
+import { acceptsOnlinePayments, retrieveStoreAccount } from './connect-account';
 import { ConfirmPaymentDto } from './dto/payment';
+import { platformFee, platformFeePercent } from './platform-fee';
 import { OrderService } from '../order/order.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { StripeService } from '../stripe/stripe.service';
@@ -268,6 +271,45 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
 
   private async ensureIntent(userId: string, orderId: string) {
     const order = await this.orderService.getPayableOrder(userId, orderId);
+    const storeId = order.order_stores[0]?.store_id;
+    const store = storeId
+      ? await this.prismaService.store.findUnique({
+          where: { id: storeId },
+          select: { stripe_account_id: true },
+        })
+      : null;
+
+    if (!store?.stripe_account_id) {
+      throw new ConflictException(
+        errorBody(
+          'seller_payout_setup_required',
+          'A loja ainda não concluiu a configuração dos pagamentos.',
+        ),
+      );
+    }
+
+    const connectedAccount = await retrieveStoreAccount(
+      this.stripe,
+      store.stripe_account_id,
+    );
+    if (!acceptsOnlinePayments(connectedAccount)) {
+      throw new ConflictException(
+        errorBody(
+          'seller_payout_setup_incomplete',
+          'A loja ainda não pode receber pagamentos online.',
+        ),
+      );
+    }
+
+    const feePercent = platformFeePercent(this.configService);
+    const orderStore = order.order_stores[0];
+    const deliveryFee = orderStore?.delivery_fee ?? 0;
+    const commission = platformFee(
+      orderStore?.subtotal ?? order.total,
+      feePercent,
+    );
+    // A plataforma fica com a comissão e os portes; o resto vai para a loja
+    const applicationFee = deliveryFee + commission;
 
     const open = await this.prismaService.payment.findFirst({
       where: {
@@ -283,10 +325,21 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
         open.stripe_payment_intent_id,
       );
 
-      if (intent.status !== 'canceled') {
+      const destination =
+        typeof intent.transfer_data?.destination === 'string'
+          ? intent.transfer_data.destination
+          : intent.transfer_data?.destination?.id;
+      if (
+        intent.status !== 'canceled' &&
+        destination === store.stripe_account_id &&
+        intent.application_fee_amount === applicationFee
+      ) {
         return { order, payment: open, intent };
       }
 
+      if (intent.status !== 'canceled') {
+        await this.stripe.paymentIntents.cancel(intent.id);
+      }
       await this.setStatus(open, PaymentStatus.CANCELLED);
     }
 
@@ -299,13 +352,16 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       {
         amount: order.total,
         currency: CURRENCY,
+        application_fee_amount: applicationFee,
+        transfer_data: { destination: store.stripe_account_id },
         // Os métodos (cartão, MB WAY…) ligam-se no Dashboard do Stripe
         automatic_payment_methods: { enabled: true },
         description: `Pedido ${order.id}`,
         metadata: {
           order_id: order.id,
           user_id: userId,
-          store_id: order.order_stores[0]?.store_id ?? '',
+          store_id: storeId ?? '',
+          platform_fee_percent: String(feePercent),
         },
       },
       { idempotencyKey: `order-${order.id}-${attempt}` },
@@ -318,6 +374,9 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
         stripe_payment_intent_id: intent.id,
         amount: intent.amount,
         currency: intent.currency,
+        platform_fee: commission,
+        seller_amount: intent.amount - applicationFee,
+        destination_account: store.stripe_account_id,
       },
       update: {},
     });
@@ -502,16 +561,25 @@ export class PaymentsService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
+    const intent = await this.stripe.paymentIntents.retrieve(
+      payment.stripe_payment_intent_id,
+    );
+    const refundParams: Stripe.RefundCreateParams = {
+      payment_intent: payment.stripe_payment_intent_id,
+      metadata: { order_id: payment.order_id },
+    };
+    if (intent.transfer_data?.destination) {
+      refundParams.reverse_transfer = true;
+      refundParams.refund_application_fee =
+        intent.application_fee_amount !== null;
+    }
+
     let refund: Stripe.Refund;
 
     try {
-      refund = await this.stripe.refunds.create(
-        {
-          payment_intent: payment.stripe_payment_intent_id,
-          metadata: { order_id: payment.order_id },
-        },
-        { idempotencyKey: `refund-${payment.id}` },
-      );
+      refund = await this.stripe.refunds.create(refundParams, {
+        idempotencyKey: `refund-${payment.id}`,
+      });
     } catch (error) {
       // Já reembolsado fora daqui (ex.: no Dashboard)
       if (this.stripeCode(error) === 'charge_already_refunded') {

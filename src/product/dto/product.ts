@@ -5,8 +5,32 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Max,
+  MaxLength,
   Min,
 } from 'class-validator';
+
+// Listagens paginadas (GET /product e GET /product/store/:storeId)
+export class ListProductsQueryDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  page: number = 1;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(50)
+  limit: number = 10;
+
+  // Pesquisa no nome e na descrição (sem distinguir maiúsculas)
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  q?: string;
+}
 
 // Os números chegam como texto no multipart, daí o @Type(() => Number)
 export class CreateProductDto {

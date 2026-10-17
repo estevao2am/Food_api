@@ -2,6 +2,7 @@ import { Type } from 'class-transformer';
 import {
   IsEnum,
   IsInt,
+  IsDateString,
   IsLatitude,
   IsLongitude,
   IsNotEmpty,
@@ -71,6 +72,10 @@ export class CheckoutDto {
   // AT_STORE só no levantamento
   @IsEnum(PaymentMethod)
   payment_method!: PaymentMethod;
+
+  @IsOptional()
+  @IsDateString()
+  pickup_at?: string;
 
   // Só no envio (no levantamento é a morada da loja)
   @ValidateIf((dto: CheckoutDto) => dto.delivery_mode === DeliveryMode.SHIPPING)
