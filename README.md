@@ -134,7 +134,7 @@ Seller wallet (Coentros wallet; Stripe stays behind the scenes, see `WalletServi
 - `GET /payments/connect/account` - Activation status: `{ connected, transfers_enabled, payouts_enabled, requirements_due, platform_fee_percent }`; `requirements_due: 0` on a wallet that isn't active yet means Stripe is still verifying
 - `POST /payments/connect/account-link` - Create or resume the Stripe-hosted verification of the store and its bank account; redirect the seller to the returned `url`. Stripe errors return `502 wallet_activation_failed` (the Stripe message is in the API log)
 - `POST /payments/connect/bank-account-link` - Stripe-hosted page to change the payout bank account (Express accounts can't change it through the API)
-- `GET /payments/connect/wallet` - `{ available_cents, instant_available_cents, instant_fee_rate, clearing_cents, clearing_available_on, pending_cents, pending_orders, platform_fee_percent, bank_account: { bank_name, last4, instant } | null, movements }`. `movements` mixes sales (`kind: "sale"`, with `gross_cents`, `commission_cents`, `net_cents` and `status: pending|available|refunded`) and withdrawals (`kind: "withdrawal"`, `method: standard|instant`, Stripe payout status), newest first
+- `GET /payments/connect/wallet` - `{ available_cents, instant_available_cents, instant_fee_rate, clearing_cents, clearing_available_on, pending_cents, pending_orders, platform_fee_percent, bank_account: { bank_name, last4, instant } | null, movements }`. `movements` mixes sales (`kind: "sale"`, with `gross_cents`, `commission_cents`, `net_cents` and `status: pending|available|refunded`) and withdrawals (`kind: "withdrawal"`, `method: standard|instant`, Stripe payout status, bank `reference` when Stripe has one), newest first (last 50)
 - `POST /payments/connect/payout` - `{ amount_cents, request_id, method? }`; withdraws to the bank account. `method: "standard"` (default, free, 1–2 business days) uses `available_cents`; `method: "instant"` (arrives in minutes, minimum €0.40) uses `instant_available_cents`. Repeating a `request_id` returns the same withdrawal. Above the balance → `409 insufficient_available_balance`; instant to a bank account that doesn't support it → `409 instant_unavailable`; below €0.40 → `409 instant_minimum`; refused by Stripe → `409 payout_failed`
 
 Balances:
@@ -160,13 +160,30 @@ stripe listen \
 # copy the whsec_... it prints into STRIPE_WEBHOOK_SECRET and restart the API
 ```
 
+### Reports (store owner)
+
+- `GET /report/sales?from=…&to=…` - Sales report for a period (ISO dates, `to` excluded, up to one year), built only from Stripe data: the store's succeeded PaymentIntents (Search API on `metadata.store_id`, created in the period, with `latest_charge`), its payouts and its balance. Pay-at-store orders don't go through Stripe and aren't included. Returns `{ from, to, account_created_at, summary, by_method, days, payments, wallet }`, amounts in cents. Each payment has `id` (pi_…), `order_id` (metadata), `paid_at` (charge date), `method`/`method_label` (e.g. `MB WAY`, `Cartão Visa •••• 4242`), `status: paid|refunded|partially_refunded`, `amount_cents` (paid by the customer), `retained_cents` (application fee: commission and shipping), `store_cents` (transferred to the store), `refunded_cents`, `store_refunded_cents` (transfer reversed in proportion) and `net_cents`. `summary` adds them up (`payments`, `retained_cents`, `store_cents`, `refunds`, `net_cents`, `average_cents`); `days` uses Lisbon dates. `wallet` has the account's current `available_cents`/`pending_cents` and the period's withdrawals with their totals. Without a Stripe account → `409 seller_payout_setup_required`; bad period → `400 invalid_report_period`. Search results can lag about a minute behind Stripe
+- `GET /report/sales/pdf?from=…&to=…` - The same report as an A4 PDF download (`coentros-vendas-AAAA-MM.pdf`), with dates in Lisbon time
+
+### Messages (customer ↔ store, about orders)
+
+One conversation per customer and store; every message is about one of that customer's orders at that store. Writing is allowed only about orders that reached the store (paid, or pay-at-store) while they are in progress, and for 7 days after they are completed or cancelled; after that the conversation stays readable. Every route takes `?as=customer|store`: the side the caller speaks for (`store` = the owner of the conversation's store). Anyone who isn't that party gets `404`.
+
+- `GET /messages/conversations?as=` - Inbox, latest activity first (up to 100; conversations without messages are hidden): `[{ id, side, store_id, other: { id, name, image }, last_message: { text, mine, created_at } | null, unread }]`. `other` is the store for the customer and the customer for the store
+- `GET /messages/unread` - Unread messages for the menu badges: `{ customer, store }`
+- `GET /messages/conversations/:id?as=&before=` - The latest 50 messages in chronological order (or the 50 before the ISO date `before`): `{ conversation, messages: [{ id, text, mine, order_id, created_at }], has_more, orders }`. `orders` lists the orders that can still be written about (`id, status, created_at, total_cents`; empty = read-only). Without `before`, it marks the conversation as read for that side
+- `POST /messages/conversations/:id?as=` - Body `{ text, order_id }` (1–2000 characters, trimmed). Returns the new message. Order not open, or not between these two → `409 order_messages_closed`
+- `POST /messages/orders/:orderId?as=` - Opens (or creates) the conversation with the other party of an order; with an optional `{ text }` it also sends the first message. Returns `{ conversation_id, message | null }`. Not a party → `404 order_not_found`; order not open → `409 order_messages_closed`
+
+For now the web app polls (open conversation every 5 s, inbox every 15 s, badges every 30 s).
+
 ### Demo data
 
 ```bash
 npx prisma db seed
 ```
 
-Creates three stores in Lisbon (with coordinates), customers and up to 4 `PENDING` orders waiting for the store to accept them. Safe to run again: it tops them back up to 4. All accounts use the password `Kiksi123!`.
+Creates demo stores in Lisbon (with coordinates): restaurants (category `Restaurantes`, including Angolan, Cape Verdean, Brazilian, Guinean and Mozambican ones with dishes and photos), a burger place, a bakery and a grocery, plus customers and up to 4 `PENDING` orders waiting for the store to accept them. Safe to run again: it tops them back up to 4. All accounts use the password `Kiksi123!`.
 
 ### Stores
 
@@ -187,7 +204,7 @@ Creates three stores in Lisbon (with coordinates), customers and up to 4 `PENDIN
 ### Products
 
 - `POST /product` - Create a product with image upload (`price` in cents, `stock`)
-- `GET /product?page=&limit=&q=` - List active products, newest first. `limit` default 10, max 50; `q` searches name and description (case-insensitive). Returns `{ data, pagination: { page, limit, total, totalPages, hasNextPage, hasPreviousPage } }`
+- `GET /product?page=&limit=&q=&sort=&store_category=&country=` - List active products. `limit` default 10, max 50; `q` searches name and description (case-insensitive); `sort` is `recent` (default, newest first), `price_asc` or `price_desc`; `store_category` and `country` filter by the store's category and origin country, each a comma-separated list of the forms they may be stored in (e.g. `restaurante,Restaurantes`, `AO,Angola`), case-insensitive. Returns `{ data, pagination: { page, limit, total, totalPages, hasNextPage, hasPreviousPage } }`
 - `GET /product/:id` - Get product by id
 - `GET /product/store/:storeId?page=&limit=&q=` - List a store's products (same parameters)
 - `PATCH /product/:id` - Update a product, including `stock` (store owner only)

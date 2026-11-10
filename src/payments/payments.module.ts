@@ -9,5 +9,7 @@ import { StripeModule } from '../stripe/stripe.module';
   imports: [OrderModule, StripeModule],
   providers: [PaymentsService, WalletService],
   controllers: [PaymentsController],
+  // O relatório de vendas lista os levantamentos da carteira
+  exports: [WalletService],
 })
 export class PaymentsModule {}

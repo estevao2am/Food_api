@@ -23,6 +23,9 @@ model User {
   refresh_tokens RefreshToken[]
   orders         Order[]
 
+  // Conversas com lojas (como cliente)
+  conversations Conversation[]
+
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
 
@@ -103,6 +106,9 @@ model Store {
 
   // Os pedidos desta loja, que podem estar em diferentes status (carrinho, pendente, pago, etc.)
   order_stores OrderStore[]
+
+  // Conversas com clientes
+  conversations Conversation[]
 
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
@@ -214,12 +220,69 @@ model Order {
   // Tentativas de cobrança no Stripe
   payments Payment[]
 
+  // Mensagens entre o cliente e a loja sobre este pedido
+  messages Message[]
+
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
 
   @@index([user_id])
   @@index([status])
   @@map("orders")
+}
+
+// ==============================
+// MENSAGENS
+// ==============================
+// Uma conversa por cliente e loja. Cada mensagem fala de um pedido (por
+// agora, só se escreve sobre pedidos que chegaram à loja; ver
+// MessagesService).
+
+model Conversation {
+  id String @id @default(uuid())
+
+  customer_id String
+  customer    User   @relation(fields: [customer_id], references: [id], onDelete: Cascade)
+
+  store_id String
+  store    Store  @relation(fields: [store_id], references: [id], onDelete: Cascade)
+
+  // Até quando cada lado leu: as mensagens do outro lado depois disto estão por ler
+  customer_read_at DateTime?
+  store_read_at    DateTime?
+
+  // Para ordenar a caixa de entrada sem ler as mensagens
+  last_message_at DateTime @default(now())
+
+  messages Message[]
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  @@unique([customer_id, store_id])
+  @@index([store_id, last_message_at])
+  @@index([customer_id, last_message_at])
+  @@map("conversations")
+}
+
+model Message {
+  id String @id @default(uuid())
+
+  conversation_id String
+  conversation    Conversation @relation(fields: [conversation_id], references: [id], onDelete: Cascade)
+
+  // Quem escreveu: o cliente ou a loja
+  sender MessageSender
+  text   String        @db.VarChar(2000)
+
+  // O pedido de que se fala
+  order_id String?
+  order    Order?  @relation(fields: [order_id], references: [id], onDelete: SetNull)
+
+  created_at DateTime @default(now())
+
+  @@index([conversation_id, created_at])
+  @@map("messages")
 }
 
 // ==============================
@@ -390,4 +453,9 @@ enum PaymentStatus {
 
 enum VerificationPurpose {
   PASSWORD_RESET
+}
+
+enum MessageSender {
+  CUSTOMER
+  STORE
 }

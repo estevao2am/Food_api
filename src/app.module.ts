@@ -11,6 +11,8 @@ import { OrderModule } from './order/order.module';
 import { MailModule } from './config/mail/mail.module';
 import { PaymentsModule } from './payments/payments.module';
 import { StripeModule } from './stripe/stripe.module';
+import { ReportModule } from './report/report.module';
+import { MessagesModule } from './messages/messages.module';
 
 @Module({
   imports: [
@@ -27,6 +29,8 @@ import { StripeModule } from './stripe/stripe.module';
     OrderModule,
     PaymentsModule,
     StripeModule,
+    ReportModule,
+    MessagesModule,
   ],
   controllers: [AppController],
   providers: [AppService],

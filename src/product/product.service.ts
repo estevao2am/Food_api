@@ -172,21 +172,62 @@ export class ProductService {
     return this.listProducts({ store_id: storeId, is_active: true }, query);
   }
 
-  /** Uma página de produtos, os mais recentes primeiro. */
+  /**
+   * Uma página de produtos: os mais recentes primeiro, ou pelo preço. Pode
+   * filtrar pela pesquisa e pela categoria e país da loja.
+   */
   private async listProducts(
     where: Prisma.ProductWhereInput,
-    { page, limit, q }: ListProductsQueryDto,
+    {
+      page,
+      limit,
+      q,
+      sort = 'recent',
+      store_category: storeCategories,
+      country: countries,
+    }: ListProductsQueryDto,
   ) {
     const search = q?.trim();
-    const filter: Prisma.ProductWhereInput = search
-      ? {
-          ...where,
-          OR: [
-            { name: { contains: search, mode: 'insensitive' } },
-            { description: { contains: search, mode: 'insensitive' } },
-          ],
-        }
-      : where;
+    // Uma das formas gravadas, sem distinguir maiúsculas
+    const oneOf = (values: string[]) =>
+      values.map((value) => ({
+        equals: value,
+        mode: Prisma.QueryMode.insensitive,
+      }));
+    const conditions: Prisma.ProductWhereInput[] = [where];
+    if (search) {
+      conditions.push({
+        OR: [
+          { name: { contains: search, mode: 'insensitive' } },
+          { description: { contains: search, mode: 'insensitive' } },
+        ],
+      });
+    }
+    if (storeCategories?.length) {
+      conditions.push({
+        store: {
+          OR: oneOf(storeCategories).map((category) => ({ category })),
+        },
+      });
+    }
+    if (countries?.length) {
+      conditions.push({
+        store: {
+          OR: oneOf(countries).map((origin_country) => ({ origin_country })),
+        },
+      });
+    }
+    const filter: Prisma.ProductWhereInput =
+      conditions.length === 1 ? where : { AND: conditions };
+
+    // O id desempata: sem ele, produtos iguais no critério podiam
+    // repetir-se ou faltar entre páginas
+    const orderBy: Prisma.ProductOrderByWithRelationInput[] =
+      sort === 'price_asc'
+        ? [{ price: 'asc' }, { created_at: 'desc' }, { id: 'desc' }]
+        : sort === 'price_desc'
+          ? [{ price: 'desc' }, { created_at: 'desc' }, { id: 'desc' }]
+          : [{ created_at: 'desc' }, { id: 'desc' }];
 
     const [products, total] = await Promise.all([
       this.prismaService.product.findMany({
@@ -194,9 +235,7 @@ export class ProductService {
         include: { category: { select: { name: true } } },
         skip: (page - 1) * limit,
         take: limit,
-        // O id desempata: sem ele, produtos com a mesma data podiam
-        // repetir-se ou faltar entre páginas
-        orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
+        orderBy,
       }),
       this.prismaService.product.count({ where: filter }),
     ]);

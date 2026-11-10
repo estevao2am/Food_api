@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
@@ -8,18 +9,39 @@ import {
   Param,
   ParseUUIDPipe,
   Post,
+  Put,
   Req,
+  UploadedFiles,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
 import type { RawBodyRequest } from '@nestjs/common';
+import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import type { Request } from 'express';
 
 import { PaymentsService } from './payments.service';
 import { WalletService } from './wallet.service';
+import type { TermsConsent } from './connect-account';
+import { ActivateWalletDto, BankAccountDto } from './dto/connect';
 import { ConfirmPaymentDto } from './dto/payment';
 import { CreatePayoutDto } from './dto/payout';
+import { errorBody } from '../common/http-error';
+import { identityDocumentMulterConfig } from '../config/multer';
 import { AuthGuard } from '../users/auth.guard';
 import { CurrentUser } from '../users/decorator/current-user.decorator';
+
+// Quem aceitou os termos da carteira: atrás do proxy da web, o IP do browser
+// vem em x-forwarded-for
+const termsConsent = (req: Request): TermsConsent => {
+  const forwarded = req.headers['x-forwarded-for'];
+  const first = (Array.isArray(forwarded) ? forwarded[0] : forwarded)
+    ?.split(',')[0]
+    ?.trim();
+  return {
+    ip: (first || req.ip || '').replace(/^::ffff:/, ''),
+    userAgent: req.headers['user-agent'],
+  };
+};
 
 @Controller('payments')
 export class PaymentsController {
@@ -58,16 +80,63 @@ export class PaymentsController {
     return this.walletService.getAccount(user.sub);
   }
 
+  /**
+   * Ativa a carteira com os dados preenchidos na Coentros (o vendedor não vai
+   * ao Stripe). Regista a aceitação dos termos com o IP e o browser.
+   */
   @UseGuards(AuthGuard)
-  @Post('connect/account-link')
-  async createConnectAccountLink(@CurrentUser() user: { sub: string }) {
-    return this.walletService.createOnboardingLink(user.sub);
+  @Post('connect/activate')
+  @HttpCode(HttpStatus.OK)
+  async activateWallet(
+    @CurrentUser() user: { sub: string },
+    @Body() data: ActivateWalletDto,
+    @Req() req: Request,
+  ) {
+    return this.walletService.activateWallet(user.sub, data, termsConsent(req));
   }
 
+  /** Muda o IBAN dos levantamentos. */
   @UseGuards(AuthGuard)
-  @Post('connect/bank-account-link')
-  async createBankAccountLink(@CurrentUser() user: { sub: string }) {
-    return this.walletService.createBankAccountLink(user.sub);
+  @Put('connect/bank-account')
+  async updateBankAccount(
+    @CurrentUser() user: { sub: string },
+    @Body() data: BankAccountDto,
+  ) {
+    return this.walletService.updateBankAccount(user.sub, data);
+  }
+
+  /** Documento de identificação (multipart: "front" e, opcional, "back"). */
+  @UseGuards(AuthGuard)
+  @Post('connect/identity-document')
+  @HttpCode(HttpStatus.OK)
+  @UseInterceptors(
+    FileFieldsInterceptor(
+      [
+        { name: 'front', maxCount: 1 },
+        { name: 'back', maxCount: 1 },
+      ],
+      identityDocumentMulterConfig,
+    ),
+  )
+  async uploadIdentityDocument(
+    @CurrentUser() user: { sub: string },
+    @UploadedFiles()
+    files: { front?: Express.Multer.File[]; back?: Express.Multer.File[] } = {},
+  ) {
+    const front = files.front?.[0];
+    if (!front) {
+      throw new BadRequestException(
+        errorBody(
+          'document_front_missing',
+          'Envie a foto da frente do documento.',
+        ),
+      );
+    }
+    return this.walletService.uploadIdentityDocument(
+      user.sub,
+      front,
+      files.back?.[0],
+    );
   }
 
   @UseGuards(AuthGuard)

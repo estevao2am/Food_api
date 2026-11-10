@@ -21,3 +21,36 @@ export const normalizePhone = (phone: string) => {
 
   return /^\+[1-9]\d{7,14}$/.test(compact) ? compact : null;
 };
+
+/** IBAN sem espaços e em maiúsculas ("pt50 0002…" → "PT500002…"). */
+export const normalizeIban = (iban: string) =>
+  iban.replace(/\s+/g, '').toUpperCase();
+
+/** IBAN já normalizado, com o dígito de controlo certo (mod 97). */
+export const isValidIban = (iban: string) => {
+  if (!/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/.test(iban)) {
+    return false;
+  }
+  const digits = (iban.slice(4) + iban.slice(0, 4)).replace(
+    /[A-Z]/g,
+    (letter) => String(letter.charCodeAt(0) - 55),
+  );
+  let rest = 0;
+  for (const digit of digits) {
+    rest = (rest * 10 + Number(digit)) % 97;
+  }
+  return rest === 1;
+};
+
+/** NIF português: 9 dígitos com o dígito de controlo certo. */
+export const isValidNif = (nif: string) => {
+  if (!/^\d{9}$/.test(nif)) {
+    return false;
+  }
+  const sum = [...nif.slice(0, 8)].reduce(
+    (total, digit, index) => total + Number(digit) * (9 - index),
+    0,
+  );
+  const check = sum % 11 < 2 ? 0 : 11 - (sum % 11);
+  return check === Number(nif[8]);
+};

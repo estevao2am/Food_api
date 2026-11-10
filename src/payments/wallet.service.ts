@@ -1,5 +1,8 @@
+import { createHash } from 'crypto';
+
 import {
   BadGatewayException,
+  BadRequestException,
   ConflictException,
   Injectable,
   Logger,
@@ -11,9 +14,18 @@ import { OrderStatus, PaymentStatus } from '@prisma/client';
 import Stripe from 'stripe';
 
 import { errorBody } from '../common/http-error';
+import { isValidIban, isValidNif } from '../common/validators';
 import { PrismaService } from '../prisma/prisma.service';
 import { StripeService } from '../stripe/stripe.service';
-import { acceptsOnlinePayments, retrieveStoreAccount } from './connect-account';
+import {
+  type TermsConsent,
+  type WalletRequirement,
+  acceptsOnlinePayments,
+  individualIdentity,
+  retrieveStoreAccount,
+  termsAttestation,
+} from './connect-account';
+import { ActivateWalletDto, BankAccountDto } from './dto/connect';
 import { CreatePayoutDto, type PayoutMethod } from './dto/payout';
 import { platformFeePercent } from './platform-fee';
 
@@ -25,8 +37,39 @@ const PAYOUT_LOCK_TIMEOUT_MS = 30_000;
 
 // Levantamentos que tiram dinheiro do saldo (os falhados e cancelados voltam)
 const WITHDRAWN_STATUSES = new Set(['pending', 'in_transit', 'paid']);
+// Idade mínima para receber pagamentos (o Stripe recusa menores)
+const MIN_SELLER_AGE = 18;
+
+// Configuração da plataforma que falta no Dashboard do Stripe: repetir não
+// adianta, por isso o log diz o que corrigir
+const PLATFORM_SETUP: Record<string, string> = {
+  account_create_activation_required:
+    'concluir a ativação do Connect no Dashboard do Stripe (Connect → Continue setup)',
+  account_creation_requirement_collection_unacknowledged:
+    'aceitar a responsabilidade pela recolha dos dados dos vendedores (Settings → Connect → Platform profile)',
+  account_creation_liability_unacknowledged:
+    'aceitar a responsabilidade pelas perdas das contas ligadas (Settings → Connect → Platform profile)',
+};
 
 type SaleStatus = 'pending' | 'available' | 'refunded';
+
+/** Uma venda online da loja, como a carteira a mostra (em cêntimos). */
+type Sale = {
+  id: string;
+  order_id: string;
+  created_at: string;
+  gross_cents: number;
+  commission_cents: number;
+  net_cents: number;
+  status: SaleStatus;
+};
+
+// Estados de pagamento que contam como venda (reembolsadas incluídas)
+const SALE_PAYMENT_STATUSES = [
+  PaymentStatus.SUCCEEDED,
+  PaymentStatus.REFUND_PENDING,
+  PaymentStatus.REFUNDED,
+];
 
 /**
  * Carteira Coentros da loja. O dinheiro fica numa conta Stripe Connect da loja
@@ -66,6 +109,10 @@ export class WalletService {
         transfers_enabled: false,
         payouts_enabled: false,
         requirements_due: 0,
+        missing: ['personal_details', 'bank_account'] as WalletRequirement[],
+        urgent: true,
+        problem: null,
+        managed_by_stripe: false,
         platform_fee_percent: feePercent,
       };
     }
@@ -79,7 +126,14 @@ export class WalletService {
       transfers_enabled: account.transfersEnabled,
       payouts_enabled: account.payoutsEnabled,
       // 0 com a carteira por ativar: os dados estão em verificação no Stripe
-      requirements_due: account.requirementsDue,
+      requirements_due: account.missing.length,
+      // O que falta (ex.: "identity_document" → pedir a foto do documento)
+      missing: account.missing,
+      // false: só fará falta a partir de um certo volume de vendas
+      urgent: account.urgent,
+      problem: account.problem,
+      // Conta Express antiga: o IBAN não se muda na Coentros
+      managed_by_stripe: account.managedByStripe,
       platform_fee_percent: feePercent,
     };
   }
@@ -107,83 +161,150 @@ export class WalletService {
     return { online_payments: acceptsOnlinePayments(account) };
   }
 
-  /** Verificação da loja e da conta bancária, nas páginas seguras do Stripe. */
-  async createOnboardingLink(userId: string) {
-    const store = await this.prismaService.store.findUnique({
-      where: { owner_id: userId },
-      include: {
-        owner: { select: { email: true, first_name: true, last_name: true } },
-      },
-    });
-    if (!store) {
-      throw new NotFoundException('Você ainda não possui uma loja');
-    }
-
-    try {
-      const accountId =
-        store.stripe_account_id ?? (await this.createStoreAccount(store));
-      const base = `${this.frontendUrl()}/dashboard/store-profile/dashboard?tab=wallet`;
-      // Link v1 de propósito: aceita contas v2, e o link v2 é recusado em
-      // modo de teste para contas "recipient" (o Stripe junta-lhes `payouts`)
-      const link = await this.stripe.accountLinks.create({
-        account: accountId,
-        type: 'account_onboarding',
-        refresh_url: `${base}&connect=refresh`,
-        return_url: `${base}&connect=return`,
-        // Só o que é obrigatório agora; o resto o Stripe pede se for preciso
-        collection_options: {
-          fields: 'currently_due',
-          future_requirements: 'omit',
-        },
-      });
-      return { url: link.url };
-    } catch (error) {
-      if (!(error instanceof Stripe.errors.StripeError)) {
-        throw error;
-      }
-
-      // Problemas de configuração da plataforma, não da loja: repetir não
-      // adianta, por isso o log diz o que corrigir
-      const platformProblem =
-        error.code === 'account_create_activation_required'
-          ? 'concluir a ativação do Connect no Dashboard do Stripe (Connect → Continue setup)'
-          : // Em live, o Stripe só redireciona para HTTPS (e não para localhost)
-            /redirected via HTTPS/i.test(error.message)
-            ? `em live o FRONTEND_URL tem de ser https (agora: ${this.frontendUrl()})`
-            : null;
-
-      if (platformProblem) {
-        this.logger.error(
-          `A plataforma ainda não pode ativar carteiras (loja ${store.id}, pedido ${error.requestId}): ${platformProblem}.`,
-        );
-        throw new ServiceUnavailableException(
-          errorBody(
-            'wallet_platform_not_ready',
-            'A ativação de carteiras ainda não está disponível na Coentros. Contacte o suporte.',
-          ),
-        );
-      }
-
-      this.logger.error(
-        `Não foi possível ativar a carteira da loja ${store.id}: ${error.message}`,
+  /**
+   * Ativa (ou completa) a carteira com o que o vendedor preencheu na Coentros:
+   * cria a conta da loja no Stripe (ou atualiza-a) e põe o IBAN para os
+   * levantamentos. O vendedor nunca sai da Coentros nem cria conta no Stripe.
+   */
+  async activateWallet(
+    userId: string,
+    data: ActivateWalletDto,
+    consent: TermsConsent,
+  ) {
+    const store = await this.findOwnedStoreWithOwner(userId);
+    this.assertValidIban(data.iban);
+    if (!isValidNif(data.nif)) {
+      throw new BadRequestException(
+        errorBody('invalid_nif', 'O NIF não é válido. Confirme os 9 dígitos.'),
       );
-      throw new BadGatewayException(
+    }
+    if (ageOn(data.date_of_birth, new Date()) < MIN_SELLER_AGE) {
+      throw new BadRequestException(
         errorBody(
-          'wallet_activation_failed',
-          'Não foi possível ativar a carteira agora. Tente novamente daqui a pouco.',
+          'seller_under_age',
+          'É preciso ter pelo menos 18 anos para receber pagamentos.',
         ),
       );
     }
+
+    const individual = individualIdentity(data, store.owner.email);
+    const attestations = termsAttestation(consent);
+
+    await this.callStripe(store.id, async () => {
+      const existing =
+        store.stripe_account_id &&
+        (await this.reusableAccount(store.id, store.stripe_account_id));
+      const accountId = existing
+        ? await this.stripe.v2.core.accounts
+            .update(existing, { identity: { individual, attestations } })
+            .then((account) => account.id)
+        : await this.createStoreAccount(store, { individual, attestations });
+
+      await this.replaceBankAccount(
+        accountId,
+        data.iban,
+        `${data.given_name} ${data.surname}`,
+      );
+    });
+
+    return this.getAccount(userId);
+  }
+
+  /** Muda a conta bancária dos levantamentos (só o IBAN, sem sair da Coentros). */
+  async updateBankAccount(userId: string, data: BankAccountDto) {
+    const store = await this.findOwnedStoreWithOwner(userId);
+    const accountId = store.stripe_account_id;
+    if (!accountId) {
+      throw new ConflictException(
+        errorBody(
+          'seller_payout_setup_required',
+          'Ative a carteira para receber pagamentos e levantar o saldo.',
+        ),
+      );
+    }
+    this.assertValidIban(data.iban);
+
+    const account = await retrieveStoreAccount(this.stripe, accountId);
+    if (account.managedByStripe) {
+      throw new ConflictException(
+        errorBody(
+          'wallet_managed_by_stripe',
+          'A conta bancária desta loja ainda não pode ser mudada na Coentros. Contacte o suporte.',
+        ),
+      );
+    }
+
+    const holder = [store.owner.first_name, store.owner.last_name]
+      .filter(Boolean)
+      .join(' ');
+    await this.callStripe(store.id, () =>
+      this.replaceBankAccount(accountId, data.iban, holder),
+    );
+
+    const bank = await this.bankAccount(accountId);
+    return {
+      bank_account: bank && {
+        bank_name: bank.bank_name,
+        last4: bank.last4,
+        instant: bank.instant,
+      },
+    };
   }
 
   /**
-   * Painel seguro do Stripe para mudar a conta bancária dos levantamentos
-   * (numa conta Express, a plataforma não pode mudá-la pela API).
+   * Foto do documento de identificação (frente e, se tiver, verso), só quando
+   * o Stripe a pede para confirmar a identidade do vendedor.
    */
-  async createBankAccountLink(userId: string) {
-    const { accountId } = await this.requirePayoutAccount(userId);
-    const link = await this.stripe.accounts.createLoginLink(accountId);
-    return { url: link.url };
+  async uploadIdentityDocument(
+    userId: string,
+    front: Express.Multer.File,
+    back?: Express.Multer.File,
+  ) {
+    const store = await this.findOwnedStore(userId);
+    const accountId = store.stripe_account_id;
+    if (!accountId) {
+      throw new ConflictException(
+        errorBody(
+          'seller_payout_setup_required',
+          'Ative a carteira para receber pagamentos e levantar o saldo.',
+        ),
+      );
+    }
+
+    await this.callStripe(store.id, async () => {
+      // Enviado em nome da conta da loja, que é de quem é o documento
+      const upload = (file: Express.Multer.File) =>
+        this.stripe.files.create(
+          {
+            purpose: 'identity_document',
+            file: {
+              data: file.buffer,
+              name: file.originalname,
+              type: 'application/octet-stream',
+            },
+          },
+          { stripeAccount: accountId },
+        );
+      const [frontFile, backFile] = await Promise.all([
+        upload(front),
+        back ? upload(back) : undefined,
+      ]);
+
+      await this.stripe.v2.core.accounts.update(accountId, {
+        identity: {
+          individual: {
+            documents: {
+              primary_verification: {
+                type: 'front_back',
+                front_back: { front: frontFile.id, back: backFile?.id },
+              },
+            },
+          },
+        },
+      });
+    });
+
+    return this.getAccount(userId);
   }
 
   // ============================================
@@ -194,23 +315,20 @@ export class WalletService {
     const { accountId } = await this.requirePayoutAccount(userId);
     const wallet = await this.loadWallet(accountId);
 
-    const movements = [
-      ...wallet.sales.map((sale) => ({ kind: 'sale' as const, ...sale })),
-      ...wallet.payouts.map((payout) => ({
-        kind: 'withdrawal' as const,
-        ...this.toWithdrawal(payout),
-      })),
-    ]
-      .sort((a, b) => b.created_at.localeCompare(a.created_at))
-      .slice(0, MOVEMENTS_LIMIT);
+    const movements = this.movements(wallet.sales, wallet.payouts).slice(
+      0,
+      MOVEMENTS_LIMIT,
+    );
 
+    const instantEnabled = this.instantPayoutsEnabled();
     return {
       // Levantamento normal (grátis)
       available_cents: wallet.available,
-      // Levantamento instantâneo (inclui o que está em liquidação)
-      instant_available_cents: wallet.instant,
+      // Levantamento instantâneo (inclui o que está em liquidação); 0 enquanto
+      // o Stripe não deixar a plataforma fazê-los
+      instant_available_cents: instantEnabled ? wallet.instant : 0,
       // Parte que fica para a taxa do instantâneo (0 sem taxa definida)
-      instant_fee_rate: wallet.instantFeeRate,
+      instant_fee_rate: instantEnabled ? wallet.instantFeeRate : 0,
       clearing_cents: wallet.clearing,
       clearing_available_on: wallet.clearingAvailableOn,
       pending_cents: wallet.pending,
@@ -223,6 +341,26 @@ export class WalletService {
       },
       movements,
     };
+  }
+
+  /**
+   * Levantamentos da conta da loja feitos no período (`to` não entra), do
+   * mais recente para o mais antigo. Para o relatório de vendas.
+   */
+  async listWithdrawals(accountId: string, from: Date, to: Date) {
+    const payouts = await this.stripe.payouts
+      .list(
+        {
+          created: { gte: unixSeconds(from), lt: unixSeconds(to) },
+          limit: 100,
+        },
+        { stripeAccount: accountId },
+      )
+      .autoPagingToArray({ limit: 10_000 });
+    return payouts.map((payout) => ({
+      kind: 'withdrawal' as const,
+      ...this.toWithdrawal(payout),
+    }));
   }
 
   /**
@@ -250,6 +388,14 @@ export class WalletService {
 
         const method = data.method ?? 'standard';
         const instant = method === 'instant';
+        if (instant && !this.instantPayoutsEnabled()) {
+          throw new ConflictException(
+            errorBody(
+              'instant_payouts_unavailable',
+              'Os levantamentos instantâneos ainda não estão disponíveis. Use o levantamento normal.',
+            ),
+          );
+        }
         if (instant && !wallet.bank?.instant) {
           throw new ConflictException(
             errorBody(
@@ -292,36 +438,8 @@ export class WalletService {
 
   /** Vendas e levantamentos da loja, e os saldos que daí resultam. */
   private async loadWallet(accountId: string) {
-    const [payments, payouts, balance, transactions, bank] = await Promise.all([
-      this.prismaService.payment.findMany({
-        where: {
-          destination_account: accountId,
-          status: {
-            in: [
-              PaymentStatus.SUCCEEDED,
-              PaymentStatus.REFUND_PENDING,
-              PaymentStatus.REFUNDED,
-            ],
-          },
-        },
-        select: {
-          id: true,
-          status: true,
-          platform_fee: true,
-          seller_amount: true,
-          stripe_payment_intent_id: true,
-          created_at: true,
-          order: {
-            select: {
-              id: true,
-              status: true,
-              paid_at: true,
-              payment_reference: true,
-            },
-          },
-        },
-        orderBy: { created_at: 'desc' },
-      }),
+    const [sales, payouts, balance, transactions, bank] = await Promise.all([
+      this.findSales(accountId),
       this.stripe.payouts
         .list({ limit: 100 }, { stripeAccount: accountId })
         .autoPagingToArray({ limit: 10_000 }),
@@ -338,23 +456,6 @@ export class WalletService {
       ),
       this.bankAccount(accountId),
     ]);
-
-    // Só conta o pagamento que ficou no pedido: os que chegaram depois de o
-    // pedido expirar foram devolvidos ao cliente
-    const sales = payments
-      .filter(
-        (payment) =>
-          payment.order.payment_reference === payment.stripe_payment_intent_id,
-      )
-      .map((payment) => ({
-        id: payment.id,
-        order_id: payment.order.id,
-        created_at: (payment.order.paid_at ?? payment.created_at).toISOString(),
-        gross_cents: payment.seller_amount + payment.platform_fee,
-        commission_cents: payment.platform_fee,
-        net_cents: payment.seller_amount,
-        status: saleStatus(payment.status, payment.order.status),
-      }));
 
     const netOf = (status: SaleStatus) =>
       sales
@@ -419,6 +520,61 @@ export class WalletService {
     };
   }
 
+  /** Vendas online da loja, da mais recente para a mais antiga. */
+  private async findSales(accountId: string): Promise<Sale[]> {
+    const payments = await this.prismaService.payment.findMany({
+      where: {
+        destination_account: accountId,
+        status: { in: SALE_PAYMENT_STATUSES },
+      },
+      select: {
+        id: true,
+        status: true,
+        platform_fee: true,
+        seller_amount: true,
+        stripe_payment_intent_id: true,
+        created_at: true,
+        order: {
+          select: {
+            id: true,
+            status: true,
+            paid_at: true,
+            payment_reference: true,
+          },
+        },
+      },
+      orderBy: { created_at: 'desc' },
+    });
+
+    // Só conta o pagamento que ficou no pedido: os que chegaram depois de o
+    // pedido expirar foram devolvidos ao cliente
+    return payments
+      .filter(
+        (payment) =>
+          payment.order.payment_reference === payment.stripe_payment_intent_id,
+      )
+      .map((payment) => ({
+        id: payment.id,
+        order_id: payment.order.id,
+        created_at: (payment.order.paid_at ?? payment.created_at).toISOString(),
+        gross_cents: payment.seller_amount + payment.platform_fee,
+        commission_cents: payment.platform_fee,
+        net_cents: payment.seller_amount,
+        status: saleStatus(payment.status, payment.order.status),
+      }));
+  }
+
+  /** Vendas e levantamentos numa só lista, do mais recente para o mais antigo. */
+  private movements(sales: Sale[], payouts: Stripe.Payout[]) {
+    return [
+      ...sales.map((sale) => ({ kind: 'sale' as const, ...sale })),
+      ...payouts.map((payout) => ({
+        kind: 'withdrawal' as const,
+        ...this.toWithdrawal(payout),
+      })),
+    ].sort((a, b) => b.created_at.localeCompare(a.created_at));
+  }
+
   private async sendPayout(
     accountId: string,
     storeId: string,
@@ -445,8 +601,24 @@ export class WalletService {
       }
 
       this.logger.warn(
-        `Levantamento recusado pelo Stripe (${accountId}): ${error.message}`,
+        `Levantamento recusado pelo Stripe (${accountId}, ${error.code ?? '-'}): ${error.message}`,
       );
+
+      // A plataforma ainda não tem Instant Payouts (limite diário do Stripe,
+      // ex.: €0.00): não é a conta da loja, por isso não se pede para a confirmar
+      if (
+        method === 'instant' &&
+        (error.code?.startsWith('instant_payouts') ||
+          /instant payouts/i.test(error.message))
+      ) {
+        throw new ConflictException(
+          errorBody(
+            'instant_payouts_unavailable',
+            'Os levantamentos instantâneos ainda não estão disponíveis. Use o levantamento normal.',
+          ),
+        );
+      }
+
       throw new ConflictException(
         error.code === 'balance_insufficient'
           ? errorBody(
@@ -469,66 +641,81 @@ export class WalletService {
       status: payout.status,
       arrival_date: new Date(payout.arrival_date * 1000).toISOString(),
       created_at: new Date(payout.created * 1000).toISOString(),
+      // Referência da transferência no banco, quando o Stripe a tem
+      reference: payout.trace_id?.value ?? null,
     };
   }
 
-  /** Conta da loja: Accounts v2, só para receber transferências e levantar. */
-  private async createStoreAccount(store: {
-    id: string;
-    name: string;
-    description: string | null;
-    category: string | null;
-    updated_at: Date;
-    owner: { email: string; first_name: string; last_name: string | null };
-  }) {
-    const account = await this.stripe.v2.core.accounts.create(
-      {
-        contact_email: store.owner.email,
-        display_name: store.name,
-        dashboard: 'express',
-        // O que a Coentros já sabe vai preenchido: na ativação, a loja só
-        // completa o que falta (morada, conta bancária…)
-        identity: {
-          country: 'PT',
-          entity_type: 'individual',
-          individual: {
-            given_name: store.owner.first_name,
-            surname: store.owner.last_name ?? undefined,
-            email: store.owner.email,
-          },
-        },
-        defaults: {
-          currency: 'eur',
-          locales: ['pt-PT'],
-          profile: {
-            doing_business_as: store.name,
-            product_description:
-              store.description?.trim() ||
-              `Venda de ${store.category?.toLowerCase() ?? 'produtos'} na Coentros`,
-            business_url: this.publicStoreUrl(store.id),
-          },
-          // Destination charges: o Stripe cobra as taxas à plataforma, e é a
-          // plataforma que responde por saldos negativos (reembolsos, disputas)
-          responsibilities: {
-            fees_collector: 'application',
-            losses_collector: 'application',
-          },
-        },
-        configuration: {
-          recipient: {
-            capabilities: {
-              stripe_balance: { stripe_transfers: { requested: true } },
-            },
-          },
-        },
-        metadata: { store_id: store.id },
+  /**
+   * Conta da loja: Accounts v2, só para receber transferências e levantar.
+   * Sem painel Stripe: os dados vêm do formulário da Coentros.
+   */
+  private async createStoreAccount(
+    store: {
+      id: string;
+      name: string;
+      description: string | null;
+      category: string | null;
+      updated_at: Date;
+      owner: { email: string };
+    },
+    identity: {
+      individual: ReturnType<typeof individualIdentity>;
+      attestations: ReturnType<typeof termsAttestation>;
+    },
+  ) {
+    const params: Stripe.V2.Core.AccountCreateParams = {
+      contact_email: store.owner.email,
+      display_name: store.name,
+      dashboard: 'none',
+      identity: {
+        country: 'PT',
+        entity_type: 'individual',
+        individual: identity.individual,
+        attestations: identity.attestations,
       },
-      // Dois cliques seguidos dão a mesma conta; se a conta for desligada da
-      // loja (muda o updated_at), volta a poder criar-se outra
-      {
-        idempotencyKey: `connect-account-v2-${store.id}-${store.updated_at.getTime()}`,
+      defaults: {
+        currency: 'eur',
+        locales: ['pt-PT'],
+        profile: {
+          doing_business_as: store.name,
+          product_description:
+            store.description?.trim() ||
+            `Venda de ${store.category?.toLowerCase() ?? 'produtos'} na Coentros`,
+          business_url: this.publicStoreUrl(store.id),
+        },
+        // Destination charges: o Stripe cobra as taxas à plataforma, e é a
+        // plataforma que responde por saldos negativos (reembolsos, disputas)
+        responsibilities: {
+          fees_collector: 'application',
+          losses_collector: 'application',
+        },
       },
-    );
+      configuration: {
+        recipient: {
+          capabilities: {
+            stripe_balance: { stripe_transfers: { requested: true } },
+          },
+        },
+      },
+      metadata: { store_id: store.id },
+    };
+
+    // Dois cliques seguidos (os mesmos dados) dão a mesma conta; com dados
+    // corrigidos, ou depois de a conta ser desligada da loja (muda o
+    // updated_at), é um pedido novo
+    const fingerprint = createHash('sha256')
+      .update(
+        JSON.stringify({
+          ...params,
+          identity: { ...params.identity, attestations: undefined },
+        }),
+      )
+      .digest('hex')
+      .slice(0, 16);
+    const account = await this.stripe.v2.core.accounts.create(params, {
+      idempotencyKey: `connect-account-v2-${store.id}-${store.updated_at.getTime()}-${fingerprint}`,
+    });
 
     await this.prismaService.store.update({
       where: { id: store.id },
@@ -583,6 +770,168 @@ export class WalletService {
       : null;
   }
 
+  /**
+   * A conta que a loja já tem serve para o formulário da Coentros? As contas
+   * Express antigas não: nelas é o Stripe que pede os dados (e os termos). Se
+   * nunca chegou a funcionar nem tem dinheiro, troca-se por uma nova (null);
+   * se já recebe vendas, não se mexe.
+   */
+  private async reusableAccount(storeId: string, accountId: string) {
+    const account = await retrieveStoreAccount(this.stripe, accountId);
+    if (!account.managedByStripe) {
+      return accountId;
+    }
+
+    const balance = await this.stripe.balance.retrieve(
+      {},
+      { stripeAccount: accountId },
+    );
+    const money = [...balance.available, ...balance.pending].some(
+      (row) => row.amount !== 0,
+    );
+    if (account.transfersEnabled || money) {
+      throw new ConflictException(
+        errorBody(
+          'wallet_managed_by_stripe',
+          'Os dados desta carteira ainda não podem ser mudados na Coentros. Contacte o suporte.',
+        ),
+      );
+    }
+
+    this.logger.warn(
+      `Loja ${storeId}: a conta Express ${accountId} nunca ficou ativa; vai ser trocada por uma conta sem painel Stripe.`,
+    );
+    return null;
+  }
+
+  /** Põe este IBAN como conta dos levantamentos e tira os anteriores. */
+  private async replaceBankAccount(
+    accountId: string,
+    iban: string,
+    holderName: string,
+  ) {
+    let bank: Stripe.BankAccount | Stripe.Card;
+    try {
+      bank = await this.stripe.accounts.createExternalAccount(accountId, {
+        external_account: {
+          object: 'bank_account',
+          country: iban.slice(0, 2),
+          currency: CURRENCY,
+          account_number: iban,
+          account_holder_name: holderName,
+          account_holder_type: 'individual',
+        },
+        default_for_currency: true,
+      });
+    } catch (error) {
+      // Já é este o IBAN da loja (ex.: formulário enviado outra vez)
+      if (this.stripeCode(error) === 'bank_account_exists') {
+        return;
+      }
+      throw error;
+    }
+
+    const banks = await this.stripe.accounts.listExternalAccounts(accountId, {
+      object: 'bank_account',
+      limit: 10,
+    });
+    for (const old of banks.data.filter((item) => item.id !== bank.id)) {
+      await this.stripe.accounts.deleteExternalAccount(accountId, old.id);
+    }
+  }
+
+  private assertValidIban(iban: string) {
+    if (!isValidIban(iban)) {
+      throw new BadRequestException(
+        errorBody(
+          'invalid_iban',
+          'O IBAN não é válido. Confirme os números (ex.: PT50 0002 0123 1234 5678 9015 4).',
+        ),
+      );
+    }
+  }
+
+  /**
+   * Erros do Stripe nas ações do vendedor (ativar, IBAN, documento), em
+   * mensagens que ele percebe. O que é configuração da plataforma vai para o
+   * log com o que corrigir.
+   */
+  private async callStripe<T>(storeId: string, action: () => Promise<T>) {
+    try {
+      return await action();
+    } catch (error) {
+      if (!(error instanceof Stripe.errors.StripeError)) {
+        throw error;
+      }
+
+      const platformProblem = PLATFORM_SETUP[error.code ?? ''];
+      if (platformProblem) {
+        this.logger.error(
+          `A plataforma ainda não pode ativar carteiras (loja ${storeId}, pedido ${error.requestId}): ${platformProblem}.`,
+        );
+        throw new ServiceUnavailableException(
+          errorBody(
+            'wallet_platform_not_ready',
+            'A ativação de carteiras ainda não está disponível na Coentros. Contacte o suporte.',
+          ),
+        );
+      }
+
+      // Dados que o Stripe não aceitou (IBAN de outro país, morada…)
+      if (error instanceof Stripe.errors.StripeInvalidRequestError) {
+        this.logger.warn(
+          `Dados da carteira recusados pelo Stripe (loja ${storeId}, ${error.code ?? '-'}): ${error.message}`,
+        );
+        throw new BadRequestException(
+          errorBody(
+            'wallet_details_rejected',
+            /account_number|iban|bank_account/i.test(
+              `${error.param ?? ''} ${error.code ?? ''}`,
+            )
+              ? 'O banco não aceitou este IBAN. Confirme-o ou use outra conta.'
+              : 'Alguns dados não foram aceites. Confirme-os e tente outra vez.',
+          ),
+        );
+      }
+
+      this.logger.error(
+        `Não foi possível guardar os dados da carteira da loja ${storeId}: ${error.message}`,
+      );
+      throw new BadGatewayException(
+        errorBody(
+          'wallet_activation_failed',
+          'Não foi possível guardar os dados agora. Tente novamente daqui a pouco.',
+        ),
+      );
+    }
+  }
+
+  /**
+   * Levantamentos instantâneos das lojas. O Stripe começa as plataformas com
+   * um limite diário de €0 e só o suporte o aumenta: até lá, a carteira só
+   * oferece (e só conta) o levantamento normal.
+   */
+  private instantPayoutsEnabled() {
+    return this.configService.get<string>('INSTANT_PAYOUTS_ENABLED') === 'true';
+  }
+
+  private stripeCode(error: unknown) {
+    return error instanceof Stripe.errors.StripeError ? error.code : undefined;
+  }
+
+  private async findOwnedStoreWithOwner(userId: string) {
+    const store = await this.prismaService.store.findUnique({
+      where: { owner_id: userId },
+      include: {
+        owner: { select: { email: true, first_name: true, last_name: true } },
+      },
+    });
+    if (!store) {
+      throw new NotFoundException('Você ainda não possui uma loja');
+    }
+    return store;
+  }
+
   private async findOwnedStore(userId: string) {
     const store = await this.prismaService.store.findUnique({
       where: { owner_id: userId },
@@ -635,6 +984,17 @@ export class WalletService {
     return url.protocol === 'https:' && !local ? url.toString() : undefined;
   }
 }
+
+/** Idade feita na data `on`, a partir de "AAAA-MM-DD". */
+function ageOn(dateOfBirth: string, on: Date) {
+  const [year, month, day] = dateOfBirth.split('-').map(Number);
+  const birthdayPassed =
+    on.getMonth() + 1 > month ||
+    (on.getMonth() + 1 === month && on.getDate() >= day);
+  return on.getFullYear() - year - (birthdayPassed ? 0 : 1);
+}
+
+const unixSeconds = (date: Date) => Math.floor(date.getTime() / 1000);
 
 function saleStatus(payment: PaymentStatus, order: OrderStatus): SaleStatus {
   if (payment !== PaymentStatus.SUCCEEDED || order === OrderStatus.CANCELLED) {

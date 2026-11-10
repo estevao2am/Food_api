@@ -78,25 +78,35 @@ describe('WalletService', () => {
   const autoPagingToArray = jest.fn();
   const stripeClient = {
     v2: {
-      core: { accounts: { create: jest.fn(), retrieve: jest.fn() } },
+      core: {
+        accounts: { create: jest.fn(), retrieve: jest.fn(), update: jest.fn() },
+      },
     },
-    accountLinks: { create: jest.fn() },
     accounts: {
-      createLoginLink: jest.fn(),
+      createExternalAccount: jest.fn(),
+      deleteExternalAccount: jest.fn(),
       listExternalAccounts: jest.fn(),
     },
+    files: { create: jest.fn() },
     balanceSettings: { retrieve: jest.fn(), update: jest.fn() },
     balance: { retrieve: jest.fn() },
     balanceTransactions: { list: jest.fn() },
     payouts: { create: jest.fn(), list: jest.fn() },
   };
 
-  /** Conta v2 da loja, como o retrieve com include a devolve. */
+  /** Conta v2 da loja (sem painel Stripe), como o retrieve com include a devolve. */
   const v2Account = ({
     status = 'active',
-    requirementsFromUser = 0,
-  }: { status?: string; requirementsFromUser?: number } = {}) => ({
+    fromUser = [],
+    errors = [],
+  }: {
+    status?: string;
+    /** Campos que o vendedor ainda tem de dar (ex.: "identity.individual.date_of_birth"). */
+    fromUser?: string[];
+    errors?: string[];
+  } = {}) => ({
     id: 'acct_store',
+    dashboard: 'none',
     configuration: {
       recipient: {
         capabilities: {
@@ -109,10 +119,18 @@ describe('WalletService', () => {
     },
     requirements: {
       entries: [
-        ...Array.from({ length: requirementsFromUser }, () => ({
+        ...fromUser.map((description) => ({
           awaiting_action_from: 'user',
+          description,
+          minimum_deadline: { status: 'currently_due' },
+          errors: errors.map((code) => ({ code, description: code })),
         })),
-        { awaiting_action_from: 'stripe' },
+        {
+          awaiting_action_from: 'stripe',
+          description: 'identity.individual.verification',
+          minimum_deadline: { status: 'currently_due' },
+          errors: [],
+        },
       ],
     },
   });
@@ -186,8 +204,12 @@ describe('WalletService', () => {
     });
   };
 
+  // Configuração da API (nos testes os instantâneos estão ligados)
+  let config: Record<string, string>;
+
   beforeEach(async () => {
     jest.resetAllMocks();
+    config = { PLATFORM_FEE_PERCENT: '5', INSTANT_PAYOUTS_ENABLED: 'true' };
     prisma.$transaction.mockImplementation(
       (fn: (client: typeof tx) => unknown) => fn(tx),
     );
@@ -204,8 +226,8 @@ describe('WalletService', () => {
         {
           provide: ConfigService,
           useValue: {
-            get: jest.fn((key: string) =>
-              key === 'PLATFORM_FEE_PERCENT' ? '5' : 'http://localhost:3000',
+            get: jest.fn(
+              (key: string) => config[key] ?? 'http://localhost:3000',
             ),
           },
         },
@@ -215,25 +237,48 @@ describe('WalletService', () => {
     service = module.get<WalletService>(WalletService);
   });
 
-  it('cria a conta da loja em Accounts v2, já preenchida, com levantamentos manuais', async () => {
-    prisma.store.findUnique.mockResolvedValue(storeWithoutAccount);
+  /** O que o vendedor preenche no formulário da carteira. */
+  const activation = {
+    given_name: 'Ana',
+    surname: 'Silva',
+    date_of_birth: '1990-06-15',
+    nif: '123456789',
+    address_line1: 'Rua Augusta 100',
+    address_line2: '',
+    postal_code: '1100-053',
+    city: 'Lisboa',
+    iban: 'PT50000201231234567890154',
+    accept_terms: true as const,
+  };
+  const consent = { ip: '85.240.1.10', userAgent: 'Mozilla/5.0' };
+
+  it('ativa a carteira na Coentros: conta sem painel Stripe, com os dados, os termos e o IBAN', async () => {
+    prisma.store.findUnique
+      .mockResolvedValueOnce(storeWithoutAccount)
+      .mockResolvedValueOnce({ id: 'store_1', stripe_account_id: 'acct_new' });
     stripeClient.v2.core.accounts.create.mockResolvedValue({ id: 'acct_new' });
+    stripeClient.v2.core.accounts.retrieve.mockResolvedValue(
+      v2Account({ status: 'pending' }),
+    );
     manualPayouts('daily');
-    stripeClient.accountLinks.create.mockResolvedValue({
-      url: 'https://connect.stripe.com/setup/e/acct_new',
+    stripeClient.accounts.createExternalAccount.mockResolvedValue({
+      id: 'ba_new',
+    });
+    stripeClient.accounts.listExternalAccounts.mockResolvedValue({
+      data: [{ id: 'ba_new' }],
     });
 
-    await expect(service.createOnboardingLink('seller_1')).resolves.toEqual({
-      url: 'https://connect.stripe.com/setup/e/acct_new',
-    });
+    await expect(
+      service.activateWallet('seller_1', activation, consent),
+    ).resolves.toMatchObject({ connected: true, transfers_enabled: false });
 
     const [params, options] = stripeClient.v2.core.accounts.create.mock
-      .calls[0] as [Record<string, unknown>, unknown];
+      .calls[0] as [Record<string, unknown>, { idempotencyKey: string }];
     expect(params).toMatchObject({
       contact_email: 'loja@example.pt',
       display_name: 'Padaria Artesanal',
-      dashboard: 'express',
-      // O que a Coentros já sabe não volta a ser pedido na ativação
+      // Sem painel Stripe: o vendedor nunca sai da Coentros
+      dashboard: 'none',
       identity: {
         country: 'PT',
         entity_type: 'individual',
@@ -241,6 +286,24 @@ describe('WalletService', () => {
           given_name: 'Ana',
           surname: 'Silva',
           email: 'loja@example.pt',
+          date_of_birth: { day: 15, month: 6, year: 1990 },
+          id_numbers: [{ type: 'pt_nif', value: '123456789' }],
+          address: {
+            line1: 'Rua Augusta 100',
+            line2: undefined,
+            postal_code: '1100-053',
+            city: 'Lisboa',
+            country: 'PT',
+          },
+        },
+        attestations: {
+          terms_of_service: {
+            account: {
+              date: expect.any(String) as string,
+              ip: '85.240.1.10',
+              user_agent: 'Mozilla/5.0',
+            },
+          },
         },
       },
       defaults: {
@@ -264,9 +327,11 @@ describe('WalletService', () => {
         },
       },
     });
-    expect(options).toEqual({
-      idempotencyKey: `connect-account-v2-store_1-${UPDATED_AT.getTime()}`,
-    });
+    expect(options.idempotencyKey).toMatch(
+      new RegExp(
+        `^connect-account-v2-store_1-${UPDATED_AT.getTime()}-[0-9a-f]{16}$`,
+      ),
+    );
     expect(prisma.store.update).toHaveBeenCalledWith({
       where: { id: 'store_1' },
       data: { stripe_account_id: 'acct_new' },
@@ -275,96 +340,284 @@ describe('WalletService', () => {
       { payments: { payouts: { schedule: { interval: 'manual' } } } },
       { stripeAccount: 'acct_new' },
     );
-    expect(stripeClient.accountLinks.create).toHaveBeenCalledWith({
-      account: 'acct_new',
-      type: 'account_onboarding',
-      refresh_url:
-        'http://localhost:3000/dashboard/store-profile/dashboard?tab=wallet&connect=refresh',
-      return_url:
-        'http://localhost:3000/dashboard/store-profile/dashboard?tab=wallet&connect=return',
-      collection_options: {
-        fields: 'currently_due',
-        future_requirements: 'omit',
+    expect(stripeClient.accounts.createExternalAccount).toHaveBeenCalledWith(
+      'acct_new',
+      {
+        external_account: {
+          object: 'bank_account',
+          country: 'PT',
+          currency: 'eur',
+          account_number: 'PT50000201231234567890154',
+          account_holder_name: 'Ana Silva',
+          account_holder_type: 'individual',
+        },
+        default_for_currency: true,
       },
-    });
+    );
   });
 
-  it('continua a ativação de uma conta que já existe, sem criar outra', async () => {
+  it('completa uma conta que já existe, sem criar outra, e troca o IBAN antigo', async () => {
     prisma.store.findUnique.mockResolvedValue({
       ...storeWithoutAccount,
       stripe_account_id: 'acct_store',
     });
-    stripeClient.accountLinks.create.mockResolvedValue({
-      url: 'https://connect.stripe.com/setup/e/acct_store',
+    stripeClient.v2.core.accounts.update.mockResolvedValue({
+      id: 'acct_store',
+    });
+    stripeClient.v2.core.accounts.retrieve.mockResolvedValue(v2Account());
+    stripeClient.accounts.createExternalAccount.mockResolvedValue({
+      id: 'ba_new',
+    });
+    stripeClient.accounts.listExternalAccounts.mockResolvedValue({
+      data: [{ id: 'ba_new' }, { id: 'ba_old' }],
     });
 
-    await expect(service.createOnboardingLink('seller_1')).resolves.toEqual({
-      url: 'https://connect.stripe.com/setup/e/acct_store',
-    });
+    await service.activateWallet('seller_1', activation, consent);
+
     expect(stripeClient.v2.core.accounts.create).not.toHaveBeenCalled();
-    expect(stripeClient.accountLinks.create).toHaveBeenCalledWith(
-      expect.objectContaining({ account: 'acct_store' }),
+    expect(stripeClient.v2.core.accounts.update).toHaveBeenCalledWith(
+      'acct_store',
+      {
+        identity: {
+          individual: expect.objectContaining({
+            given_name: 'Ana',
+          }) as unknown,
+          attestations: expect.objectContaining({
+            terms_of_service: expect.anything() as unknown,
+          }) as unknown,
+        },
+      },
+    );
+    expect(stripeClient.accounts.deleteExternalAccount).toHaveBeenCalledWith(
+      'acct_store',
+      'ba_old',
     );
   });
 
-  it('responde 502 com uma mensagem clara quando o Stripe recusa a ativação', async () => {
+  it.each([
+    [{ iban: 'PT50000201231234567890155' }, 'invalid_iban'],
+    [{ nif: '123456780' }, 'invalid_nif'],
+    [
+      { date_of_birth: `${new Date().getFullYear() - 16}-01-01` },
+      'seller_under_age',
+    ],
+  ])('recusa %o sem ir ao Stripe', async (change, code) => {
     prisma.store.findUnique.mockResolvedValue(storeWithoutAccount);
-    stripeClient.v2.core.accounts.create.mockRejectedValue(
-      new Stripe.errors.StripeInvalidRequestError({
-        type: 'invalid_request_error',
-        message: 'Stripe no longer recommends Accounts v1…',
-      }),
-    );
 
     await expect(
-      service.createOnboardingLink('seller_1'),
-    ).rejects.toMatchObject({
-      status: 502,
-      response: { code: 'wallet_activation_failed' },
-    });
-    expect(prisma.store.update).not.toHaveBeenCalled();
+      service.activateWallet('seller_1', { ...activation, ...change }, consent),
+    ).rejects.toMatchObject({ status: 400, response: { code } });
+    expect(stripeClient.v2.core.accounts.create).not.toHaveBeenCalled();
   });
 
-  it('responde 503 (e não "tente daqui a pouco") quando a plataforma ainda não pode criar contas', async () => {
-    prisma.store.findUnique.mockResolvedValue(storeWithoutAccount);
-    stripeClient.v2.core.accounts.create.mockRejectedValue(
-      new Stripe.errors.StripeInvalidRequestError({
-        type: 'invalid_request_error',
-        code: 'account_create_activation_required',
-        message:
-          'Your account must be activated in order to create accounts. You can activate your accounts at https://dashboard.stripe.com/account/onboarding.',
-      }),
-    );
+  it.each([
+    'account_create_activation_required',
+    'account_creation_requirement_collection_unacknowledged',
+    'account_creation_liability_unacknowledged',
+  ])(
+    'responde 503 (e não "tente daqui a pouco") quando falta configurar a plataforma: %s',
+    async (code) => {
+      prisma.store.findUnique.mockResolvedValue(storeWithoutAccount);
+      stripeClient.v2.core.accounts.create.mockRejectedValue(
+        new Stripe.errors.StripeInvalidRequestError({
+          type: 'invalid_request_error',
+          code,
+          message: 'Please review the responsibilities…',
+        }),
+      );
 
-    await expect(
-      service.createOnboardingLink('seller_1'),
-    ).rejects.toMatchObject({
-      status: 503,
-      response: { code: 'wallet_platform_not_ready' },
-    });
-    expect(prisma.store.update).not.toHaveBeenCalled();
-    expect(stripeClient.accountLinks.create).not.toHaveBeenCalled();
-  });
+      await expect(
+        service.activateWallet('seller_1', activation, consent),
+      ).rejects.toMatchObject({
+        status: 503,
+        response: { code: 'wallet_platform_not_ready' },
+      });
+      expect(prisma.store.update).not.toHaveBeenCalled();
+    },
+  );
 
-  it('responde 503 quando o Stripe recusa o link por o FRONTEND_URL não ser https (live)', async () => {
+  it('troca uma conta Express que nunca ficou ativa por uma conta da Coentros', async () => {
     prisma.store.findUnique.mockResolvedValue({
       ...storeWithoutAccount,
-      stripe_account_id: 'acct_existing',
+      stripe_account_id: 'acct_express',
     });
-    stripeClient.accountLinks.create.mockRejectedValue(
+    stripeClient.v2.core.accounts.retrieve.mockResolvedValue({
+      ...v2Account({ status: 'restricted' }),
+      dashboard: 'express',
+    });
+    stripeClient.balance.retrieve.mockResolvedValue({
+      available: [{ currency: 'eur', amount: 0 }],
+      pending: [{ currency: 'eur', amount: 0 }],
+    });
+    stripeClient.v2.core.accounts.create.mockResolvedValue({ id: 'acct_new' });
+    manualPayouts();
+    stripeClient.accounts.createExternalAccount.mockResolvedValue({
+      id: 'ba_new',
+    });
+    stripeClient.accounts.listExternalAccounts.mockResolvedValue({
+      data: [{ id: 'ba_new' }],
+    });
+
+    await service.activateWallet('seller_1', activation, consent);
+
+    // Nas contas Express o Stripe não deixa a plataforma aceitar os termos
+    expect(stripeClient.v2.core.accounts.update).not.toHaveBeenCalled();
+    expect(stripeClient.v2.core.accounts.create).toHaveBeenCalledWith(
+      expect.objectContaining({ dashboard: 'none' }),
+      expect.anything(),
+    );
+    expect(prisma.store.update).toHaveBeenCalledWith({
+      where: { id: 'store_1' },
+      data: { stripe_account_id: 'acct_new' },
+    });
+  });
+
+  it('não mexe numa conta Express que já recebe vendas', async () => {
+    prisma.store.findUnique.mockResolvedValue({
+      ...storeWithoutAccount,
+      stripe_account_id: 'acct_express',
+    });
+    stripeClient.v2.core.accounts.retrieve.mockResolvedValue({
+      ...v2Account(),
+      dashboard: 'express',
+    });
+    stripeClient.balance.retrieve.mockResolvedValue({
+      available: [{ currency: 'eur', amount: 1_250 }],
+      pending: [],
+    });
+
+    await expect(
+      service.activateWallet('seller_1', activation, consent),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { code: 'wallet_managed_by_stripe' },
+    });
+    expect(stripeClient.v2.core.accounts.create).not.toHaveBeenCalled();
+    expect(prisma.store.update).not.toHaveBeenCalled();
+  });
+
+  it('responde 400 com uma mensagem clara quando o banco recusa o IBAN', async () => {
+    prisma.store.findUnique.mockResolvedValue({
+      ...storeWithoutAccount,
+      stripe_account_id: 'acct_store',
+    });
+    stripeClient.v2.core.accounts.retrieve.mockResolvedValue(v2Account());
+    stripeClient.v2.core.accounts.update.mockResolvedValue({
+      id: 'acct_store',
+    });
+    stripeClient.accounts.createExternalAccount.mockRejectedValue(
       new Stripe.errors.StripeInvalidRequestError({
         type: 'invalid_request_error',
-        message: 'Livemode requests must always be redirected via HTTPS.',
+        param: 'external_account[account_number]',
+        message: 'Invalid account number',
       }),
     );
 
     await expect(
-      service.createOnboardingLink('seller_1'),
+      service.activateWallet('seller_1', activation, consent),
     ).rejects.toMatchObject({
-      status: 503,
-      response: { code: 'wallet_platform_not_ready' },
+      status: 400,
+      response: {
+        code: 'wallet_details_rejected',
+        message:
+          'O banco não aceitou este IBAN. Confirme-o ou use outra conta.',
+      },
     });
-    expect(stripeClient.v2.core.accounts.create).not.toHaveBeenCalled();
+  });
+
+  it('muda o IBAN na Coentros, mas não nas contas Express antigas', async () => {
+    prisma.store.findUnique.mockResolvedValue({
+      ...storeWithoutAccount,
+      stripe_account_id: 'acct_store',
+    });
+    stripeClient.v2.core.accounts.retrieve.mockResolvedValue(v2Account());
+    stripeClient.accounts.createExternalAccount.mockResolvedValue({
+      id: 'ba_new',
+    });
+    stripeClient.accounts.listExternalAccounts
+      .mockResolvedValueOnce({ data: [{ id: 'ba_new' }, { id: 'ba_old' }] })
+      .mockResolvedValueOnce({
+        data: [
+          {
+            id: 'ba_new',
+            object: 'bank_account',
+            bank_name: 'Caixa Geral de Depósitos',
+            last4: '0154',
+            default_for_currency: true,
+            available_payout_methods: ['standard'],
+          },
+        ],
+      });
+
+    await expect(
+      service.updateBankAccount('seller_1', { iban: activation.iban }),
+    ).resolves.toEqual({
+      bank_account: {
+        bank_name: 'Caixa Geral de Depósitos',
+        last4: '0154',
+        instant: false,
+      },
+    });
+    expect(stripeClient.accounts.deleteExternalAccount).toHaveBeenCalledWith(
+      'acct_store',
+      'ba_old',
+    );
+
+    // Express: o IBAN só muda nas páginas do Stripe
+    stripeClient.v2.core.accounts.retrieve.mockResolvedValue({
+      ...v2Account(),
+      dashboard: 'express',
+    });
+    await expect(
+      service.updateBankAccount('seller_1', { iban: activation.iban }),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { code: 'wallet_managed_by_stripe' },
+    });
+  });
+
+  it('envia o documento de identificação em nome da conta da loja', async () => {
+    prisma.store.findUnique.mockResolvedValue({
+      id: 'store_1',
+      stripe_account_id: 'acct_store',
+    });
+    stripeClient.files.create
+      .mockResolvedValueOnce({ id: 'file_front' })
+      .mockResolvedValueOnce({ id: 'file_back' });
+    stripeClient.v2.core.accounts.retrieve.mockResolvedValue(
+      v2Account({ status: 'pending' }),
+    );
+    const file = (name: string) =>
+      ({
+        buffer: Buffer.from(name),
+        originalname: `${name}.jpg`,
+      }) as Express.Multer.File;
+
+    await service.uploadIdentityDocument(
+      'seller_1',
+      file('frente'),
+      file('verso'),
+    );
+
+    expect(stripeClient.files.create).toHaveBeenCalledWith(
+      expect.objectContaining({ purpose: 'identity_document' }),
+      { stripeAccount: 'acct_store' },
+    );
+    expect(stripeClient.v2.core.accounts.update).toHaveBeenCalledWith(
+      'acct_store',
+      {
+        identity: {
+          individual: {
+            documents: {
+              primary_verification: {
+                type: 'front_back',
+                front_back: { front: 'file_front', back: 'file_back' },
+              },
+            },
+          },
+        },
+      },
+    );
   });
 
   it('diz ao checkout se a loja aceita pagamentos online', async () => {
@@ -396,13 +649,21 @@ describe('WalletService', () => {
     ).resolves.toEqual({ online_payments: true });
   });
 
-  it('mostra se a carteira espera por dados da loja ou pela verificação', async () => {
+  it('mostra o que falta à carteira, agrupado como o ecrã o pede', async () => {
     prisma.store.findUnique.mockResolvedValue({
       id: 'store_1',
       stripe_account_id: 'acct_store',
     });
     stripeClient.v2.core.accounts.retrieve.mockResolvedValue(
-      v2Account({ status: 'pending', requirementsFromUser: 2 }),
+      v2Account({
+        status: 'pending',
+        fromUser: [
+          'identity.individual.date_of_birth',
+          'identity.individual.address.line1',
+          'identity.individual.documents.primary_verification',
+        ],
+        errors: ['verification_failed_keyed_identity'],
+      }),
     );
 
     await expect(service.getAccount('seller_1')).resolves.toEqual({
@@ -410,6 +671,11 @@ describe('WalletService', () => {
       transfers_enabled: false,
       payouts_enabled: false,
       requirements_due: 2,
+      missing: ['personal_details', 'identity_document'],
+      urgent: true,
+      problem:
+        'Não foi possível confirmar a sua identidade com os dados indicados. Envie uma foto do documento de identificação.',
+      managed_by_stripe: false,
       platform_fee_percent: 5,
     });
   });
@@ -667,5 +933,87 @@ describe('WalletService', () => {
       status: 409,
       response: { code: 'insufficient_available_balance' },
     });
+  });
+
+  it('sem os instantâneos ligados, a carteira só conta (e só faz) o levantamento normal', async () => {
+    config.INSTANT_PAYOUTS_ENABLED = 'false';
+    activeWallet({
+      stripeAvailable: 0,
+      instantGross: 380,
+      sales: [sale('done', OrderStatus.COMPLETED, 380, 20)],
+      releasesOn: [1_761_350_400],
+    });
+
+    await expect(service.getWallet('seller_1')).resolves.toMatchObject({
+      available_cents: 0,
+      instant_available_cents: 0,
+      clearing_cents: 380,
+    });
+    await expect(
+      service.createPayout('seller_1', {
+        amount_cents: 380,
+        request_id: REQUEST_ID,
+        method: 'instant',
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { code: 'instant_payouts_unavailable' },
+    });
+    expect(stripeClient.payouts.create).not.toHaveBeenCalled();
+  });
+
+  it('diz que o instantâneo ainda não está disponível quando o Stripe não o deixa à plataforma', async () => {
+    activeWallet({
+      stripeAvailable: 0,
+      instantGross: 380,
+      sales: [sale('done', OrderStatus.COMPLETED, 380, 20)],
+    });
+    stripeClient.payouts.create.mockRejectedValue(
+      new Stripe.errors.StripeInvalidRequestError({
+        type: 'invalid_request_error',
+        message:
+          'You have exceeded your daily volume limit of €0.00 eur for Instant Payouts across your connected accounts. Please contact us at https://support.stripe.com/contact/email for assistance.',
+      }),
+    );
+
+    await expect(
+      service.createPayout('seller_1', {
+        amount_cents: 380,
+        request_id: REQUEST_ID,
+        method: 'instant',
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { code: 'instant_payouts_unavailable' },
+    });
+  });
+
+  it('lista os levantamentos de um período para o relatório de vendas', async () => {
+    autoPagingToArray.mockResolvedValue([
+      payout('po_paid', 5_000, 'paid'),
+      payout('po_failed', 1_000, 'failed'),
+    ]);
+    // Outubro de 2026 em Lisboa (a hora de inverno começa a 25)
+    const from = new Date('2026-09-30T23:00:00.000Z');
+    const to = new Date('2026-11-01T00:00:00.000Z');
+
+    const withdrawals = await service.listWithdrawals('acct_store', from, to);
+
+    expect(stripeClient.payouts.list).toHaveBeenCalledWith(
+      {
+        created: { gte: from.getTime() / 1000, lt: to.getTime() / 1000 },
+        limit: 100,
+      },
+      { stripeAccount: 'acct_store' },
+    );
+    expect(withdrawals).toMatchObject([
+      {
+        kind: 'withdrawal',
+        id: 'po_paid',
+        amount_cents: 5_000,
+        status: 'paid',
+      },
+      { kind: 'withdrawal', id: 'po_failed', status: 'failed' },
+    ]);
   });
 });
