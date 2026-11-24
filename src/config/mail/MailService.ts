@@ -55,7 +55,92 @@ export class MailService {
       `,
     });
   }
+
+  /** Pedido de ajuda para a caixa do suporte; "Responder" vai direto para quem escreveu. */
+  async sendSupportRequest(request: SupportRequestMail): Promise<void> {
+    const { reference, topic, message, side, user, store, order } = request;
+    const rows: [string, string][] = [
+      ['Referência', reference],
+      ['Assunto', topic],
+      ['De', `${user.name} <${user.email}> (id ${user.id})`],
+      ['Escreve como', side],
+      ...(store
+        ? ([['Loja da pessoa', `${store.name} (id ${store.id})`]] as [
+            string,
+            string,
+          ][])
+        : []),
+      ...(order
+        ? ([
+            ['Pedido', order.id],
+            ['Estado', order.status],
+            ['Loja do pedido', order.store_name ?? '—'],
+            ['Total', `€${(order.total_cents / 100).toFixed(2)}`],
+            ['Feito em', order.created_at.toISOString()],
+          ] as [string, string][])
+        : []),
+    ];
+
+    await this.mailerService.sendMail({
+      to: request.to,
+      replyTo: user.email,
+      subject: `[${reference}] ${topic} · ${user.name}`,
+      text: `${rows.map(([label, value]) => `${label}: ${value}`).join('\n')}\n\n${message}`,
+      html: `
+        <table style="font-size: 14px; border-collapse: collapse;">
+          ${rows
+            .map(
+              ([label, value]) =>
+                `<tr><td style="padding: 2px 12px 2px 0; color: #666;">${escapeHtml(label)}</td><td>${escapeHtml(value)}</td></tr>`,
+            )
+            .join('')}
+        </table>
+        <p style="white-space: pre-wrap; font-size: 15px;">${escapeHtml(message)}</p>
+      `,
+    });
+  }
+
+  /** Confirmação para quem pediu ajuda, com a referência e a mensagem enviada. */
+  async sendSupportConfirmation(
+    email: string,
+    name: string | null,
+    reference: string,
+    message: string,
+  ): Promise<void> {
+    const greeting = `Olá ${escapeHtml(name ?? 'Utilizador')}`;
+
+    await this.mailerService.sendMail({
+      to: email,
+      subject: `Recebemos o seu pedido de ajuda (${reference})`,
+      text: `Olá ${name ?? 'Utilizador'}, recebemos a sua mensagem e vamos responder para este email. A referência é ${reference}.\n\nA sua mensagem:\n${message}`,
+      html: `
+        <p>${greeting},</p>
+
+        <p>Recebemos a sua mensagem e vamos responder para este email. A referência é <strong>${reference}</strong>.</p>
+
+        <p style="color: #666;">A sua mensagem:</p>
+        <p style="white-space: pre-wrap; border-left: 3px solid #ddd; padding-left: 12px;">${escapeHtml(message)}</p>
+      `,
+    });
+  }
 }
+
+export type SupportRequestMail = {
+  to: string;
+  reference: string;
+  topic: string;
+  message: string;
+  side: 'cliente' | 'loja';
+  user: { id: string; name: string; email: string };
+  store: { id: string; name: string } | null;
+  order: {
+    id: string;
+    status: string;
+    total_cents: number;
+    created_at: Date;
+    store_name: string | null;
+  } | null;
+};
 
 const escapeHtml = (value: string) =>
   value.replace(

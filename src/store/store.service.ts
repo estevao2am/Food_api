@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
   NotFoundException,
@@ -6,9 +7,52 @@ import {
 
 import { Readable } from 'node:stream';
 import { ConfigService } from '@nestjs/config';
+import { Prisma } from '@prisma/client';
 import { v2 as cloudinary, UploadApiResponse } from 'cloudinary';
+import { errorBody } from '../common/http-error';
 import { PrismaService } from '../prisma/prisma.service';
-import { CreateStoreDto, UpdateStoreDto } from './dto/store';
+import {
+  CreateStoreDto,
+  UpdateStoreAvailabilityDto,
+  UpdateStoreDto,
+  UpdateStoreHoursDto,
+} from './dto/store';
+import {
+  type StoreAvailability,
+  type StoreClosure,
+  type WeeklyHours,
+  storeStatus,
+  upcomingClosures,
+  validateClosures,
+  validateWeeklyHours,
+} from './opening-hours';
+
+/** Pausa mais longa que se aceita (para mais tempo há o "fechada até reabrir"). */
+const MAX_PAUSE_MS = 7 * 24 * 60 * 60 * 1000;
+
+type AvailabilityColumns = {
+  opening_hours: Prisma.JsonValue | null;
+  closures: Prisma.JsonValue | null;
+  paused_until: Date | null;
+  temporarily_closed: boolean;
+};
+
+/** Os campos do horário de uma loja, como o opening-hours.ts os usa. */
+export function availabilityOf(store: AvailabilityColumns): StoreAvailability {
+  return {
+    opening_hours: (store.opening_hours as WeeklyHours | null) ?? null,
+    closures: (store.closures as StoreClosure[] | null) ?? null,
+    paused_until: store.paused_until,
+    temporarily_closed: store.temporarily_closed,
+  };
+}
+
+/** Junta `is_open` (se recebe pedidos agora) aos dados da loja. */
+function withOpenState<T extends AvailabilityColumns>(
+  store: T,
+): T & { is_open: boolean } {
+  return { ...store, is_open: storeStatus(availabilityOf(store)).open };
+}
 
 @Injectable()
 export class StoresService {
@@ -110,7 +154,7 @@ export class StoresService {
       throw new NotFoundException('Loja não encontrada');
     }
 
-    return store;
+    return withOpenState(store);
   }
 
   async findAllStores(page = 1, requestedLimit = 30) {
@@ -132,6 +176,10 @@ export class StoresService {
           cover_image: true,
           latitude: true,
           longitude: true,
+          opening_hours: true,
+          closures: true,
+          paused_until: true,
+          temporarily_closed: true,
           created_at: true,
         },
       }),
@@ -140,7 +188,7 @@ export class StoresService {
     const totalPages = Math.ceil(total / limit);
 
     return {
-      data: stores,
+      data: stores.map(withOpenState),
       pagination: {
         page: safePage,
         limit,
@@ -185,6 +233,91 @@ export class StoresService {
       throw new NotFoundException('Você ainda não possui uma loja');
     }
 
+    return withOpenState(store);
+  }
+
+  /**
+   * Horário semanal e encerramentos da loja de quem tem a sessão.
+   * Os encerramentos que já acabaram não se guardam. Devolve como o GET /store/me.
+   */
+  async updateHours(userId: string, data: UpdateStoreHoursDto) {
+    const store = await this.ownStoreId(userId);
+
+    const hoursError =
+      data.opening_hours === null
+        ? null
+        : validateWeeklyHours(data.opening_hours);
+    const closuresError = validateClosures(data.closures);
+    if (hoursError || closuresError) {
+      throw new BadRequestException(
+        errorBody('invalid_opening_hours', (hoursError ?? closuresError)!),
+      );
+    }
+
+    const closures = upcomingClosures(data.closures).map((c) => ({
+      from: c.from,
+      to: c.to,
+      ...(c.reason?.trim() ? { reason: c.reason.trim() } : {}),
+    }));
+
+    await this.prismaService.store.update({
+      where: { id: store.id },
+      data: {
+        opening_hours:
+          data.opening_hours === null
+            ? Prisma.DbNull
+            : (data.opening_hours as unknown as Prisma.InputJsonValue),
+        closures,
+      },
+    });
+
+    return this.findMyStore(userId);
+  }
+
+  /**
+   * Pausa (até uma hora, no máximo 7 dias) ou fecho até reabrir. Só muda o
+   * que vier: `paused_until: null` tira a pausa, `temporarily_closed: false` reabre.
+   */
+  async updateAvailability(userId: string, data: UpdateStoreAvailabilityDto) {
+    const store = await this.ownStoreId(userId);
+
+    let pausedUntil: Date | null | undefined;
+    if (data.paused_until !== undefined) {
+      pausedUntil = data.paused_until ? new Date(data.paused_until) : null;
+      const now = Date.now();
+      if (
+        pausedUntil &&
+        (pausedUntil.getTime() <= now ||
+          pausedUntil.getTime() > now + MAX_PAUSE_MS)
+      ) {
+        throw new BadRequestException(
+          errorBody(
+            'invalid_pause',
+            'A pausa tem de acabar no futuro, no máximo daqui a 7 dias.',
+          ),
+        );
+      }
+    }
+
+    await this.prismaService.store.update({
+      where: { id: store.id },
+      data: {
+        paused_until: pausedUntil,
+        temporarily_closed: data.temporarily_closed,
+      },
+    });
+
+    return this.findMyStore(userId);
+  }
+
+  private async ownStoreId(userId: string) {
+    const store = await this.prismaService.store.findUnique({
+      where: { owner_id: userId },
+      select: { id: true },
+    });
+    if (!store) {
+      throw new NotFoundException('Você ainda não possui uma loja');
+    }
     return store;
   }
 

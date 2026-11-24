@@ -7,6 +7,7 @@ import {
   ParseIntPipe,
   Patch,
   Post,
+  Put,
   Query,
   UseGuards,
   UploadedFiles,
@@ -17,7 +18,12 @@ import { multerConfig } from '../config/multer';
 import { StoresService } from './store.service';
 import { AuthGuard } from '../users/auth.guard';
 import { CurrentUser } from '../users/decorator/current-user.decorator';
-import { CreateStoreDto, UpdateStoreDto } from './dto/store';
+import {
+  CreateStoreDto,
+  UpdateStoreAvailabilityDto,
+  UpdateStoreDto,
+  UpdateStoreHoursDto,
+} from './dto/store';
 
 // Logótipo e capa da loja (multipart), na criação e na edição
 const storeImages = () =>
@@ -77,6 +83,30 @@ export class StoresController {
     @CurrentUser() user: { sub: string },
   ) {
     return this.storesService.updateMyStore(user.sub, data, files);
+  }
+
+  /**
+   * Horário semanal e encerramentos (JSON). `opening_hours: null` = sem horário.
+   */
+  @UseGuards(AuthGuard)
+  @Put('hours')
+  async updateHours(
+    @Body() data: UpdateStoreHoursDto,
+    @CurrentUser() user: { sub: string },
+  ) {
+    return this.storesService.updateHours(user.sub, data);
+  }
+
+  /**
+   * Pausar os pedidos (`paused_until`) ou fechar até reabrir (`temporarily_closed`).
+   */
+  @UseGuards(AuthGuard)
+  @Patch('availability')
+  async updateAvailability(
+    @Body() data: UpdateStoreAvailabilityDto,
+    @CurrentUser() user: { sub: string },
+  ) {
+    return this.storesService.updateAvailability(user.sub, data);
   }
 
   @Get()

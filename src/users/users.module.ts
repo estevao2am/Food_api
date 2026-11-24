@@ -8,6 +8,20 @@ import { AuthTokensService } from './auth-tokens.service';
 import { MailModule } from 'src/config/mail/mail.module';
 import { VerificationModule } from '../verification/verification.module';
 
+/**
+ * Quem souber o JWT_SECRET consegue criar uma sessão de qualquer utilizador.
+ * Sem ele, ou se for curto, a API não arranca.
+ * Gerar um: `node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"`
+ */
+export function requireStrongSecret(secret: string | undefined): string {
+  if (!secret || secret.length < 32) {
+    throw new Error(
+      'JWT_SECRET em falta ou demasiado curto (mínimo 32 caracteres). Gere um aleatório e ponha-o no .env.',
+    );
+  }
+  return secret;
+}
+
 @Module({
   imports: [
     MailModule,
@@ -18,7 +32,7 @@ import { VerificationModule } from '../verification/verification.module';
       global: true,
 
       useFactory: (configService: ConfigService): JwtModuleOptions => ({
-        secret: configService.get<string>('JWT_SECRET'),
+        secret: requireStrongSecret(configService.get<string>('JWT_SECRET')),
         signOptions: {
           // cast to any to satisfy JwtModuleOptions typing for expiresIn
           expiresIn: (configService.get<string>('JWT_EXPIRES_IN') ??

@@ -13,6 +13,7 @@ import { PaymentsModule } from './payments/payments.module';
 import { StripeModule } from './stripe/stripe.module';
 import { ReportModule } from './report/report.module';
 import { MessagesModule } from './messages/messages.module';
+import { SupportModule } from './support/support.module';
 
 @Module({
   imports: [
@@ -31,6 +32,7 @@ import { MessagesModule } from './messages/messages.module';
     StripeModule,
     ReportModule,
     MessagesModule,
+    SupportModule,
   ],
   controllers: [AppController],
   providers: [AppService],

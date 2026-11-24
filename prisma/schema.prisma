@@ -96,6 +96,16 @@ model Store {
   latitude  Float?
   longitude Float?
 
+  // Horário (ver src/store/opening-hours.ts). null = sem horário: aberta sempre
+  // { mon: [{ open: "12:00", close: "15:00" }, ...], ..., sun: [] }
+  opening_hours      Json?
+  // Encerramentos por datas (férias, feriados): [{ from, to, reason? }]
+  closures           Json?
+  // Pausa do dono: não recebe pedidos até esta hora
+  paused_until       DateTime?
+  // Fechada até o dono reabrir
+  temporarily_closed Boolean   @default(false)
+
   owner_id String @unique
 
   owner User @relation(fields: [owner_id], references: [id], onDelete: Cascade)

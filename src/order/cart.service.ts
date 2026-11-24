@@ -15,6 +15,8 @@ import {
 
 import { errorBody } from '../common/http-error';
 import { PrismaService } from '../prisma/prisma.service';
+import { isOpenAt, storeStatus } from '../store/opening-hours';
+import { availabilityOf } from '../store/store.service';
 import { CheckoutDto } from './dto/order';
 import {
   orderInclude,
@@ -198,6 +200,8 @@ export class CartService {
         );
       }
 
+      await this.assertStoreTakesOrder(tx, data);
+
       if (
         data.expected_total !== undefined &&
         data.expected_total !== orderStore.subtotal
@@ -346,6 +350,59 @@ export class CartService {
       where: { id: cartId },
       include: orderInclude(),
     });
+  }
+
+  /**
+   * Só se encomenda a uma loja aberta: dentro do horário, sem pausa, fora dos
+   * encerramentos e sem estar fechada até reabrir. Uma hora de levantamento
+   * marcada tem de ser no futuro e dentro do horário.
+   */
+  private async assertStoreTakesOrder(
+    tx: Prisma.TransactionClient,
+    data: CheckoutDto,
+  ) {
+    const store = await tx.store.findUnique({
+      where: { id: data.store_id },
+      select: {
+        opening_hours: true,
+        closures: true,
+        paused_until: true,
+        temporarily_closed: true,
+      },
+    });
+    if (!store) {
+      throw new NotFoundException(
+        errorBody('store_not_found', 'Loja não encontrada.'),
+      );
+    }
+
+    const availability = availabilityOf(store);
+    const now = new Date();
+    const status = storeStatus(availability, now);
+    if (!status.open) {
+      const opensAt =
+        status.reason === 'temporarily_closed' ? null : status.opensAt;
+      throw new ConflictException({
+        ...errorBody(
+          'store_closed',
+          'A loja está fechada de momento e não está a receber pedidos.',
+        ),
+        reason: status.reason,
+        opens_at: opensAt?.toISOString() ?? null,
+      });
+    }
+
+    if (data.delivery_mode === DeliveryMode.PICKUP && data.pickup_at) {
+      const pickupAt = new Date(data.pickup_at);
+      if (pickupAt <= now || !isOpenAt(availability, pickupAt)) {
+        throw new BadRequestException(
+          errorBody(
+            'pickup_time_unavailable',
+            'A loja não está aberta à hora de levantamento escolhida. Escolha outra hora.',
+          ),
+        );
+      }
+    }
   }
 
   private paymentTimeoutMinutes() {

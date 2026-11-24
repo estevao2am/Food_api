@@ -1,3 +1,5 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import PDFDocument from 'pdfkit';
 
 import type { ReportService } from './report.service';
@@ -7,25 +9,57 @@ type Store = { name: string; address: string | null };
 
 /**
  * Relatório de vendas em PDF (A4), para a loja guardar ou enviar à
- * contabilidade, só com o que está na Stripe: o resumo, os pagamentos por
- * método e por dia, cada pagamento, o saldo e os levantamentos. As datas
- * são as de Portugal, seja qual for o fuso do servidor.
+ * contabilidade, só com o que está na Stripe. Por esta ordem: o cabeçalho
+ * com a marca Coentros (logomarca + logotipo), a loja e o período; 1. o
+ * resumo; 2. por método; 3. por dia; 4. cada pagamento; 5. a carteira
+ * (saldo e levantamentos); e as notas. As datas são as de Portugal, seja
+ * qual for o fuso do servidor.
  */
 
 const TIME_ZONE = 'Europe/Lisbon';
 const MARGIN = 48;
-// Espaço por cima do rodapé (número da página)
+// Espaço por cima do rodapé
 const FOOTER_SPACE = 16;
 const CELL_PADDING = 4;
 // Uma tabela até esta altura não se parte entre páginas
 const KEEP_TOGETHER = 300;
 
-const BRAND = '#074C4E';
-const TEXT = '#1C2B2B';
-const MUTED = '#6B7A7A';
-const LINE = '#DCE3E3';
-const HEADER_FILL = '#EEF4F4';
-const TOTAL_FILL = '#F6F8F8';
+// As cores do logótipo Coentros
+const BRAND = '#14532D';
+const LEAF = '#4C9A2A';
+const CREAM = '#FAF7F0';
+const ON_BRAND = '#C9E6B8';
+const TEXT = '#1D2A22';
+const MUTED = '#6A776F';
+const LINE = '#DCE5DE';
+const HEADER_FILL = '#EEF5EF';
+const TOTAL_FILL = '#F5F8F5';
+const SOFT_FILL = '#F3F7F3';
+
+// ---------- Marca ----------
+
+// O ícone (logomarca) e o nome (logotipo), em src/report/assets. O build
+// copia-os para junto deste ficheiro (nest-cli.json); com o `start:dev` que
+// já corria antes, ainda se leem de src.
+const ASSET_DIRS = [
+  join(__dirname, 'assets'),
+  join(process.cwd(), 'src', 'report', 'assets'),
+];
+const WORDMARK_RATIO = 583 / 160;
+
+/**
+ * O caminho da imagem (ou null). Pelo caminho, e não pelo conteúdo, o PDFKit
+ * guarda cada imagem uma só vez por documento, mesmo usada em todas as páginas.
+ */
+function assetPath(name: string): string | null {
+  const dir = ASSET_DIRS.find((d) => existsSync(join(d, name)));
+  return dir ? join(dir, name) : null;
+}
+
+const BRAND_IMAGES = {
+  icon: assetPath('coentro-icon.png'),
+  wordmark: assetPath('coentro-wordmark.png'),
+};
 
 const PAYMENT_STATUS = {
   paid: 'Pago',
@@ -98,19 +132,70 @@ export function salesReportFilename(from: Date) {
   return `coentros-vendas-${part('year')}-${part('month')}.pdf`;
 }
 
+const lisbonParts = new Intl.DateTimeFormat('en-CA', {
+  timeZone: TIME_ZONE,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+const monthYear = new Intl.DateTimeFormat('pt-PT', {
+  timeZone: TIME_ZONE,
+  month: 'long',
+  year: 'numeric',
+});
+
+/** Meia-noite do dia 1 em Lisboa: "AAAA-MM", senão null. */
+function monthStartOf(date: Date) {
+  const parts = Object.fromEntries(
+    lisbonParts.formatToParts(date).map((p) => [p.type, p.value]),
+  );
+  return parts.day === '01' && parts.hour === '00' && parts.minute === '00'
+    ? `${parts.year}-${parts.month}`
+    : null;
+}
+
+/**
+ * "Outubro de 2026" quando o período é um mês certo (o caso da app);
+ * senão "01/10/2026 – 15/10/2026".
+ */
+export function periodTitle(report: Pick<SalesReport, 'from' | 'to'>) {
+  const from = new Date(report.from);
+  const to = new Date(report.to);
+  const first = monthStartOf(from);
+  const next = monthStartOf(to);
+  if (first && next) {
+    const [year, month] = first.split('-').map(Number);
+    const expected = `${month === 12 ? year + 1 : year}-${String((month % 12) + 1).padStart(2, '0')}`;
+    if (next === expected) {
+      const label = monthYear.format(from);
+      return label.charAt(0).toUpperCase() + label.slice(1);
+    }
+  }
+  return `${shortDate.format(from)} – ${shortDate.format(lastDay(report))}`;
+}
+
+/** `to` não entra: o último dia é o anterior. */
+const lastDay = (report: Pick<SalesReport, 'to'>) =>
+  new Date(new Date(report.to).getTime() - 1);
+
 export function renderSalesReportPdf(
   report: SalesReport,
   store: Store,
   issuedAt = new Date(),
 ): Promise<Buffer> {
+  const period = periodTitle(report);
   const doc = new PDFDocument({
     size: 'A4',
     margin: MARGIN,
     // Para numerar as páginas no fim
     bufferPages: true,
     info: {
-      Title: `Relatório de vendas - ${store.name}`,
+      Title: `Relatório de vendas - ${store.name} - ${period}`,
       Author: 'Coentros',
+      Creator: 'Coentros',
     },
   });
   const chunks: Buffer[] = [];
@@ -120,16 +205,20 @@ export function renderSalesReportPdf(
     doc.on('error', reject);
   });
 
-  header(doc, report, store, issuedAt);
-  summary(doc, report);
-  notes(doc);
+  // As secções numeram-se pela ordem em que aparecem
+  let section = 0;
+  const next = () => ++section;
+
+  header(doc, report, store, period, issuedAt);
+  summary(doc, report, next());
   if (report.payments.length > 0) {
-    methodsTable(doc, report);
-    daysTable(doc, report);
-    paymentsTable(doc, report);
+    methodsTable(doc, report, next());
+    daysTable(doc, report, next());
+    paymentsTable(doc, report, next());
   }
-  walletSection(doc, report);
-  footers(doc);
+  walletSection(doc, report, next());
+  notes(doc);
+  footers(doc, store, period);
 
   doc.end();
   return done;
@@ -137,46 +226,72 @@ export function renderSalesReportPdf(
 
 // ---------- Secções ----------
 
+/**
+ * A marca (logomarca + logotipo) à esquerda e o título do documento à
+ * direita; por baixo, a loja e o período em dois blocos.
+ */
 function header(
   doc: PDFKit.PDFDocument,
   report: SalesReport,
   store: Store,
+  period: string,
   issuedAt: Date,
 ) {
-  doc.font('Helvetica-Bold').fontSize(18).fillColor(BRAND);
-  doc.text('Coentros', MARGIN, MARGIN);
-  doc.font('Helvetica-Bold').fontSize(14).fillColor(TEXT);
-  doc.text('Relatório de vendas');
-  doc.font('Helvetica').fontSize(9).fillColor(MUTED);
-  doc.text('Pagamentos online processados pela Stripe');
-  doc.moveDown(0.6);
+  const top = MARGIN;
+  const logoHeight = 34;
+  brandLockup(doc, MARGIN, top, logoHeight);
 
-  doc.font('Helvetica-Bold').fontSize(10).fillColor(TEXT);
-  doc.text(printable(store.name));
-  doc.font('Helvetica').fillColor(MUTED);
-  if (store.address) {
-    doc.text(printable(store.address));
-  }
-  doc.moveDown(0.4);
+  doc.font('Helvetica-Bold').fontSize(7.5).fillColor(LEAF);
+  doc.text('RELATÓRIO DE VENDAS', MARGIN, top + 2, {
+    width: contentWidth(doc),
+    align: 'right',
+    characterSpacing: 1.2,
+  });
+  doc.font('Helvetica-Bold').fontSize(16).fillColor(BRAND);
+  doc.text(period, MARGIN, top + 14, {
+    width: contentWidth(doc),
+    align: 'right',
+  });
 
-  // `to` não entra: o último dia é o anterior
-  const last = new Date(new Date(report.to).getTime() - 1);
-  doc.fillColor(TEXT);
-  doc.text(
-    `Período: ${longDate.format(new Date(report.from))} a ${longDate.format(last)}`,
-  );
-  doc.fillColor(MUTED);
-  doc.text(
-    `Emitido a ${longDate.format(issuedAt)}, às ${time.format(issuedAt)}`,
-  );
-  doc.moveDown(0.8);
-  rule(doc);
-  doc.moveDown(0.8);
+  // Linha da marca: verde-escuro, com o início na cor da folha
+  const ruleY = top + logoHeight + 12;
+  doc.rect(MARGIN, ruleY, contentWidth(doc), 2).fill(BRAND);
+  doc.rect(MARGIN, ruleY, 56, 2).fill(LEAF);
+
+  infoBoxes(doc, ruleY + 14, [
+    {
+      label: 'LOJA',
+      lines: [
+        { text: printable(store.name), bold: true },
+        ...(store.address
+          ? [{ text: printable(store.address), muted: true }]
+          : []),
+      ],
+    },
+    {
+      label: 'PERÍODO',
+      lines: [
+        {
+          text: `${longDate.format(new Date(report.from))} a ${longDate.format(lastDay(report))}`,
+          bold: true,
+        },
+        {
+          text: `Emitido a ${longDate.format(issuedAt)}, às ${time.format(issuedAt)}`,
+          muted: true,
+        },
+        {
+          text: 'Pagamentos online processados pela Stripe',
+          muted: true,
+        },
+      ],
+    },
+  ]);
+  doc.moveDown(1.4);
 }
 
-function summary(doc: PDFKit.PDFDocument, report: SalesReport) {
+function summary(doc: PDFKit.PDFDocument, report: SalesReport, number: number) {
   const s = report.summary;
-  sectionTitle(doc, 'Resumo');
+  sectionTitle(doc, 'Resumo', number);
 
   if (s.payments.count === 0) {
     doc.font('Helvetica').fontSize(10).fillColor(MUTED);
@@ -185,6 +300,32 @@ function summary(doc: PDFKit.PDFDocument, report: SalesReport) {
     return;
   }
 
+  kpiTiles(doc, [
+    {
+      label: 'Pagamentos recebidos',
+      value: euros(s.payments.total_cents),
+      note: plural(s.payments.count, 'pagamento', 'pagamentos'),
+    },
+    {
+      label: 'Retido pela Coentros',
+      value: minus(s.retained_cents),
+      note: 'Comissão e portes',
+    },
+    {
+      label: 'Líquido para a loja',
+      value: euros(s.net_cents),
+      note:
+        s.refunds.count > 0
+          ? `Já sem ${plural(s.refunds.count, 'reembolso', 'reembolsos')}`
+          : 'Depois da comissão e dos portes',
+      highlight: true,
+    },
+  ]);
+
+  // As contas por extenso, do que o cliente pagou ao que fica para a loja
+  doc.font('Helvetica-Bold').fontSize(7).fillColor(LEAF);
+  doc.text('DETALHE', MARGIN, doc.y, { characterSpacing: 1 });
+  doc.moveDown(0.4);
   amountRow(
     doc,
     `Pagamentos recebidos (${s.payments.count})`,
@@ -215,25 +356,37 @@ function summary(doc: PDFKit.PDFDocument, report: SalesReport) {
       { muted: true },
     );
   }
-  doc.moveDown(0.8);
+  doc.moveDown(1.4);
 }
 
-/** Como ler os números (logo a seguir ao resumo). */
+/** Como ler os números (no fim, depois de todas as secções). */
 function notes(doc: PDFKit.PDFDocument) {
   const lines = [
     'Só entram os pagamentos online da loja na Stripe, na data do pagamento. Os pedidos pagos na loja não passam pela Stripe e não aparecem aqui.',
     'Comissão e portes: o que a Coentros retém de cada pagamento (os portes são pagos à transportadora). O resto é transferido para a conta da loja na Stripe.',
     'Reembolsos: pagamentos deste período devolvidos ao cliente; a transferência para a loja é revertida na mesma proporção.',
+    'Os levantamentos de um período podem incluir pagamentos de períodos anteriores.',
   ];
+  sectionTitle(doc, 'Notas');
   doc.font('Helvetica').fontSize(8).fillColor(MUTED);
   for (const line of lines) {
-    doc.text(line, MARGIN, doc.y, { width: contentWidth(doc) });
-    doc.moveDown(0.2);
+    if (doc.y + 24 > pageBottom(doc)) {
+      doc.addPage();
+    }
+    const y = doc.y;
+    doc.fillColor(LEAF).text('•', MARGIN, y);
+    doc.fillColor(MUTED).text(line, MARGIN + 10, y, {
+      width: contentWidth(doc) - 10,
+    });
+    doc.moveDown(0.3);
   }
-  doc.moveDown(1);
 }
 
-function methodsTable(doc: PDFKit.PDFDocument, report: SalesReport) {
+function methodsTable(
+  doc: PDFKit.PDFDocument,
+  report: SalesReport,
+  number: number,
+) {
   const total = report.summary.payments.total_cents;
   table(
     doc,
@@ -251,11 +404,15 @@ function methodsTable(doc: PDFKit.PDFDocument, report: SalesReport) {
         percent(row.total_cents, total),
       ],
     })),
-    { title: 'Por método de pagamento' },
+    { title: 'Por método de pagamento', number },
   );
 }
 
-function daysTable(doc: PDFKit.PDFDocument, report: SalesReport) {
+function daysTable(
+  doc: PDFKit.PDFDocument,
+  report: SalesReport,
+  number: number,
+) {
   const s = report.summary;
   table(
     doc,
@@ -285,11 +442,15 @@ function daysTable(doc: PDFKit.PDFDocument, report: SalesReport) {
         fill: TOTAL_FILL,
       },
     ],
-    { title: 'Pagamentos por dia' },
+    { title: 'Pagamentos por dia', number },
   );
 }
 
-function paymentsTable(doc: PDFKit.PDFDocument, report: SalesReport) {
+function paymentsTable(
+  doc: PDFKit.PDFDocument,
+  report: SalesReport,
+  number: number,
+) {
   const s = report.summary;
   table(
     doc,
@@ -341,35 +502,43 @@ function paymentsTable(doc: PDFKit.PDFDocument, report: SalesReport) {
         fill: TOTAL_FILL,
       },
     ],
-    { title: `Pagamentos (${report.payments.length})`, fontSize: 7.5 },
+    {
+      title: `Pagamentos (${report.payments.length})`,
+      number,
+      fontSize: 7.5,
+    },
   );
 }
 
-function walletSection(doc: PDFKit.PDFDocument, report: SalesReport) {
+function walletSection(
+  doc: PDFKit.PDFDocument,
+  report: SalesReport,
+  number: number,
+) {
   const wallet = report.wallet;
 
   // O saldo, o resumo e os primeiros levantamentos ficam na mesma página
   if (doc.y + 220 > pageBottom(doc)) {
     doc.addPage();
   }
-  sectionTitle(doc, 'Carteira na Stripe');
-  amountRow(
-    doc,
-    'Saldo disponível para levantar (agora)',
-    euros(wallet.available_cents),
-  );
-  amountRow(
-    doc,
-    'Saldo pendente, a libertar pela Stripe (agora)',
-    euros(wallet.pending_cents),
-  );
-  doc.moveDown(0.4);
-  amountRow(
-    doc,
-    `Levantado para o banco no período (${plural(wallet.count, 'levantamento', 'levantamentos')})`,
-    euros(wallet.paid_cents + wallet.in_progress_cents),
-    { bold: true },
-  );
+  sectionTitle(doc, 'Carteira na Stripe', number);
+  kpiTiles(doc, [
+    {
+      label: 'Disponível para levantar',
+      value: euros(wallet.available_cents),
+      note: 'Saldo agora',
+    },
+    {
+      label: 'Pendente na Stripe',
+      value: euros(wallet.pending_cents),
+      note: 'Saldo agora, ainda a libertar',
+    },
+    {
+      label: 'Levantado no período',
+      value: euros(wallet.paid_cents + wallet.in_progress_cents),
+      note: plural(wallet.count, 'levantamento', 'levantamentos'),
+    },
+  ]);
   if (wallet.in_progress_cents > 0) {
     amountRow(
       doc,
@@ -386,12 +555,6 @@ function walletSection(doc: PDFKit.PDFDocument, report: SalesReport) {
       { muted: true },
     );
   }
-  doc.font('Helvetica').fontSize(8).fillColor(MUTED);
-  doc.text(
-    'Os levantamentos de um período podem incluir pagamentos de períodos anteriores.',
-    MARGIN,
-    doc.y,
-  );
   doc.moveDown(0.8);
 
   if (wallet.withdrawals.length === 0) {
@@ -435,27 +598,58 @@ function walletSection(doc: PDFKit.PDFDocument, report: SalesReport) {
   );
 }
 
-/** "Página 1 de 3" e o aviso, em todas as páginas. */
-function footers(doc: PDFKit.PDFDocument) {
+/**
+ * Em todas as páginas: a logomarca, de que relatório se trata (loja e
+ * período, para as folhas soltas), o aviso e "Página 1 de 3".
+ */
+function footers(doc: PDFKit.PDFDocument, store: Store, period: string) {
   const { start, count } = doc.bufferedPageRange();
+  // Um nome muito comprido não pode empurrar o número da página
+  const name = printable(store.name);
+  const storeName = name.length > 40 ? `${name.slice(0, 39)}…` : name;
+  const pageWidth = 70;
   for (let index = start; index < start + count; index++) {
     doc.switchToPage(index);
     // Escrever na margem de baixo sem o PDFKit abrir outra página
     const bottom = doc.page.margins.bottom;
     doc.page.margins.bottom = 0;
-    const y = doc.page.height - MARGIN + 12;
-    doc.font('Helvetica').fontSize(8).fillColor(MUTED);
-    doc.text(
-      'Coentros · Documento informativo. Não substitui fatura.',
-      MARGIN,
-      y,
-      { lineBreak: false },
-    );
-    doc.text(`Página ${index - start + 1} de ${count}`, MARGIN, y, {
-      width: contentWidth(doc),
-      align: 'right',
+    const y = doc.page.height - MARGIN + 4;
+    doc
+      .moveTo(MARGIN, y)
+      .lineTo(MARGIN + contentWidth(doc), y)
+      .lineWidth(0.5)
+      .strokeColor(LINE)
+      .stroke();
+
+    const iconSize = 16;
+    let textX = MARGIN;
+    if (BRAND_IMAGES.icon) {
+      doc.image(BRAND_IMAGES.icon, MARGIN, y + 7, {
+        width: iconSize,
+        height: iconSize,
+      });
+      textX += iconSize + 6;
+    }
+    const textWidth = contentWidth(doc) - (textX - MARGIN) - pageWidth;
+    doc.font('Helvetica-Bold').fontSize(7.5).fillColor(TEXT);
+    doc.text(`Relatório de vendas · ${storeName} · ${period}`, textX, y + 7, {
+      width: textWidth,
       lineBreak: false,
     });
+    doc.font('Helvetica').fontSize(7).fillColor(MUTED);
+    doc.text(
+      'Coentros · Documento informativo. Não substitui fatura.',
+      textX,
+      y + 17,
+      { width: textWidth, lineBreak: false },
+    );
+    doc.font('Helvetica').fontSize(7.5).fillColor(MUTED);
+    doc.text(
+      `Página ${index - start + 1} de ${count}`,
+      MARGIN + contentWidth(doc) - pageWidth,
+      y + 11,
+      { width: pageWidth, align: 'right', lineBreak: false },
+    );
     doc.page.margins.bottom = bottom;
   }
 }
@@ -476,14 +670,144 @@ function rule(doc: PDFKit.PDFDocument) {
     .stroke();
 }
 
-/** Título de secção; não fica sozinho no fim da página. */
-function sectionTitle(doc: PDFKit.PDFDocument, title: string) {
+/** Título de secção ("2  Por método"); não fica sozinho no fim da página. */
+function sectionTitle(doc: PDFKit.PDFDocument, title: string, number?: number) {
   if (doc.y + 70 > pageBottom(doc)) {
     doc.addPage();
   }
+  const y = doc.y;
+  let x = MARGIN;
+  if (number !== undefined) {
+    // O número num quadrado com a cor da marca
+    const size = 15;
+    doc.roundedRect(MARGIN, y - 1, size, size, 3).fill(BRAND);
+    doc.font('Helvetica-Bold').fontSize(8.5).fillColor(CREAM);
+    doc.text(String(number), MARGIN, y + 2.5, {
+      width: size,
+      align: 'center',
+      lineBreak: false,
+    });
+    x += size + 7;
+  }
   doc.font('Helvetica-Bold').fontSize(12).fillColor(BRAND);
-  doc.text(title, MARGIN, doc.y);
-  doc.moveDown(0.4);
+  doc.text(title, x, y, { width: contentWidth(doc) - (x - MARGIN) });
+  doc.x = MARGIN;
+  doc.moveDown(0.5);
+}
+
+/**
+ * Logomarca (o ícone) + logotipo (o nome), lado a lado, com `height` de
+ * altura. Sem as imagens, escreve "Coentros".
+ */
+function brandLockup(
+  doc: PDFKit.PDFDocument,
+  x: number,
+  y: number,
+  height: number,
+) {
+  const { icon, wordmark } = BRAND_IMAGES;
+  if (!icon || !wordmark) {
+    doc.font('Helvetica-Bold').fontSize(20).fillColor(BRAND);
+    doc.text('Coentros', x, y + height / 2 - 10, { lineBreak: false });
+    return;
+  }
+  doc.image(icon, x, y, { width: height, height });
+  // O nome um pouco mais baixo que o ícone, ao centro
+  const wordHeight = height * 0.74;
+  doc.image(wordmark, x + height + 9, y + (height - wordHeight) / 2, {
+    width: wordHeight * WORDMARK_RATIO,
+    height: wordHeight,
+  });
+}
+
+type InfoBox = {
+  label: string;
+  lines: { text: string; bold?: boolean; muted?: boolean }[];
+};
+
+/** Blocos lado a lado (ex.: a loja e o período), com a mesma altura. */
+function infoBoxes(doc: PDFKit.PDFDocument, y: number, boxes: InfoBox[]) {
+  const gap = 12;
+  const pad = 10;
+  const width = (contentWidth(doc) - gap * (boxes.length - 1)) / boxes.length;
+  const inner = width - pad * 2;
+  const style = (line: InfoBox['lines'][number]) =>
+    doc
+      .font(line.bold ? 'Helvetica-Bold' : 'Helvetica')
+      .fontSize(line.bold ? 10 : 8.5);
+
+  const labelHeight = 13;
+  const heightOf = (box: InfoBox) =>
+    box.lines.reduce(
+      (total, line) =>
+        total + style(line).heightOfString(line.text, { width: inner }) + 1.5,
+      pad * 2 + labelHeight,
+    );
+  const height = Math.max(...boxes.map(heightOf));
+
+  boxes.forEach((box, index) => {
+    const x = MARGIN + index * (width + gap);
+    doc.roundedRect(x, y, width, height, 6).fill(SOFT_FILL);
+    doc.font('Helvetica-Bold').fontSize(7).fillColor(LEAF);
+    doc.text(box.label, x + pad, y + pad, {
+      width: inner,
+      characterSpacing: 1,
+    });
+    let lineY = y + pad + labelHeight;
+    for (const line of box.lines) {
+      style(line).fillColor(line.muted ? MUTED : TEXT);
+      doc.text(line.text, x + pad, lineY, { width: inner });
+      lineY = doc.y + 1.5;
+    }
+  });
+  doc.x = MARGIN;
+  doc.y = y + height;
+}
+
+type Kpi = { label: string; value: string; note: string; highlight?: boolean };
+
+/** Os números principais em destaque (o último a verde, o que fica para a loja). */
+function kpiTiles(doc: PDFKit.PDFDocument, tiles: Kpi[]) {
+  const gap = 10;
+  const pad = 10;
+  const height = 60;
+  const width = (contentWidth(doc) - gap * (tiles.length - 1)) / tiles.length;
+  if (doc.y + height > pageBottom(doc)) {
+    doc.addPage();
+  }
+  const y = doc.y;
+  tiles.forEach((tile, index) => {
+    const x = MARGIN + index * (width + gap);
+    doc
+      .roundedRect(x, y, width, height, 6)
+      .fill(tile.highlight ? BRAND : SOFT_FILL);
+    doc
+      .font('Helvetica')
+      .fontSize(8)
+      .fillColor(tile.highlight ? ON_BRAND : MUTED);
+    doc.text(tile.label, x + pad, y + pad, {
+      width: width - pad * 2,
+      lineBreak: false,
+    });
+    doc
+      .font('Helvetica-Bold')
+      .fontSize(16)
+      .fillColor(tile.highlight ? CREAM : TEXT);
+    doc.text(tile.value, x + pad, y + pad + 12, {
+      width: width - pad * 2,
+      lineBreak: false,
+    });
+    doc
+      .font('Helvetica')
+      .fontSize(7.5)
+      .fillColor(tile.highlight ? ON_BRAND : MUTED);
+    doc.text(tile.note, x + pad, y + pad + 32, {
+      width: width - pad * 2,
+      lineBreak: false,
+    });
+  });
+  doc.x = MARGIN;
+  doc.y = y + height + 12;
 }
 
 /** Descrição à esquerda e valor à direita, na mesma linha. */
@@ -532,7 +856,11 @@ function table(
   doc: PDFKit.PDFDocument,
   columns: Column[],
   rows: Row[],
-  { title, fontSize = 8.5 }: { title?: string; fontSize?: number } = {},
+  {
+    title,
+    number,
+    fontSize = 8.5,
+  }: { title?: string; number?: number; fontSize?: number } = {},
 ) {
   const header: Row = {
     cells: columns.map((column) => column.title),
@@ -552,7 +880,7 @@ function table(
     doc.addPage();
   }
   if (title) {
-    sectionTitle(doc, title);
+    sectionTitle(doc, title, number);
   }
   drawRow(doc, columns, header, fontSize);
   for (const row of rows) {

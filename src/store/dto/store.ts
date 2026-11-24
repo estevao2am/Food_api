@@ -1,11 +1,19 @@
 import { Transform, Type } from 'class-transformer';
 import {
+  IsArray,
+  IsBoolean,
+  IsDateString,
+  IsDefined,
   IsLatitude,
   IsLongitude,
   IsNotEmpty,
+  IsObject,
   IsOptional,
   IsString,
+  ValidateIf,
 } from 'class-validator';
+
+import type { StoreClosure, WeeklyHours } from '../opening-hours';
 
 export class CreateStoreDto {
   @IsNotEmpty()
@@ -92,4 +100,30 @@ export class UpdateStoreDto {
   @IsString()
   @IsNotEmpty()
   origin_country?: string;
+}
+
+// Horário e encerramentos (JSON). O conteúdo é validado no serviço com
+// validateWeeklyHours / validateClosures (ver opening-hours.ts).
+export class UpdateStoreHoursDto {
+  // null = sem horário: a loja está aberta a qualquer hora
+  @IsDefined()
+  @ValidateIf((_dto, value) => value !== null)
+  @IsObject()
+  opening_hours!: WeeklyHours | null;
+
+  @IsArray()
+  closures!: StoreClosure[];
+}
+
+// Pausa rápida ou fecho até reabrir
+export class UpdateStoreAvailabilityDto {
+  // Pausa até esta hora (ISO); null tira a pausa
+  @IsOptional()
+  @ValidateIf((_dto, value) => value !== null)
+  @IsDateString()
+  paused_until?: string | null;
+
+  @IsOptional()
+  @IsBoolean()
+  temporarily_closed?: boolean;
 }

@@ -101,7 +101,7 @@ Cart
 - `PATCH /order/cart/item/:productId` - `{ quantity }`
 - `DELETE /order/cart/item/:productId`
 - `GET /order/shipping-fee` - Fixed server-configured shipping fee in cents; default is €3.99
-- `POST /order/checkout` - `{ store_id, delivery_mode: SHIPPING|PICKUP, payment_method: ONLINE|AT_STORE, delivery_address? (shipping), delivery_latitude?, delivery_longitude?, delivery_instructions?, pickup_at? (pickup), expected_total? }`. Fails with `out_of_stock` (409) or, when `expected_total` no longer matches, `price_changed` (409). Shipping fee is added by the API and is never accepted from the client.
+- `POST /order/checkout` - `{ store_id, delivery_mode: SHIPPING|PICKUP, payment_method: ONLINE|AT_STORE, delivery_address? (shipping), delivery_latitude?, delivery_longitude?, delivery_instructions?, pickup_at? (pickup), expected_total? }`. Fails with `out_of_stock` (409) or, when `expected_total` no longer matches, `price_changed` (409). When the store isn't taking orders now (see Opening hours), `store_closed` (409) with `reason` (`hours | paused | closure | temporarily_closed`) and `opens_at` (ISO or `null`); a `pickup_at` in the past or outside the store's hours gives `pickup_time_unavailable` (400). Shipping fee is added by the API and is never accepted from the client.
 
 Customer
 - `GET /order?status=&page=` - My orders
@@ -177,6 +177,12 @@ One conversation per customer and store; every message is about one of that cust
 
 For now the web app polls (open conversation every 5 s, inbox every 15 s, badges every 30 s).
 
+### Support ("Contactar a Coentros")
+
+- `POST /support/requests` - Body `{ topic, message, order_id?, side? }`. `topic` is `order | payment | account | selling | other`; `message` is 10–2000 characters (trimmed); `order_id` must be one of the caller's orders (placed by them, or received by their store), otherwise `404 order_not_found`; `side` is `customer | store`. Emails the request to `SUPPORT_EMAIL` (reply-to is the user's email) with the user, their store and the order, then emails the user a confirmation. Returns `{ reference }` (e.g. `SUP-3FA9C1`). Up to 5 requests per user per hour (`429 support_rate_limited`, counted per API instance). Without `SUPPORT_EMAIL` → `503 support_unavailable`
+
+Requests aren't stored in the database: the support inbox is the record.
+
 ### Demo data
 
 ```bash
@@ -192,6 +198,12 @@ Creates demo stores in Lisbon (with coordinates): restaurants (category `Restaur
 - `GET /store/me` - The authenticated user's store
 - `GET /store/:id` - Get store by id
 - `PATCH /store` - Update the authenticated user's store (each user has one). Multipart like `POST /store`; only the fields sent change. `name`, `category`, `origin_country`, `description`, `address`, `latitude`, `longitude`; an empty `description`/`address` clears it; new `profile_image`/`cover_image` files replace the old ones. Returns the store like `GET /store/me`
+- `PUT /store/hours` - Weekly hours and closures of the authenticated user's store (JSON, replaces both): `{ opening_hours: { mon: [{ open: "12:00", close: "15:00" }, …], …, sun: [] } | null, closures: [{ from: "YYYY-MM-DD", to: "YYYY-MM-DD", reason? }] }`. All 7 days are required; up to 3 non-overlapping ranges per day in `HH:MM`; a range whose `close` is at or before `open` ends the next day (`00:00`–`00:00` is the whole day). `null` = no hours: open at any time. Up to 30 closures (inclusive dates, at most 366 days each, `reason` up to 60 characters); closures that already ended are dropped. Invalid input → `400 invalid_opening_hours` with a Portuguese message. Returns the store like `GET /store/me`
+- `PATCH /store/availability` - `{ paused_until?, temporarily_closed? }`. Only what is sent changes. `paused_until` (ISO, future, at most 7 days ahead) stops new orders until then, `null` lifts the pause (otherwise `400 invalid_pause`); `temporarily_closed: true` closes the store until the owner reopens it. Returns the store like `GET /store/me`
+
+#### Opening hours
+
+Times are always Lisbon time (`Europe/Lisbon`, daylight saving included). `GET /store`, `GET /store/me` and `GET /store/:id` return `opening_hours`, `closures`, `paused_until`, `temporarily_closed` and `is_open` (whether it takes orders at response time). The rules live in `src/store/opening-hours.ts`; the web app has the same file (`src/lib/opening-hours.ts`) so both always agree. Copy it to the other side when you change it.
 
 ### Categories
 

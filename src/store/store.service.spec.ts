@@ -87,7 +87,7 @@ describe('StoresService.updateMyStore', () => {
         name: 'Elantra',
         description: '',
       }),
-    ).resolves.toBe(myStore);
+    ).resolves.toEqual({ ...myStore, is_open: true });
 
     const [{ where, data }] = prisma.store.update.mock.calls[0];
     expect(where).toEqual({ id: 'store_1' });
