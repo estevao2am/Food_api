@@ -3,13 +3,16 @@ import {
   Controller,
   Get,
   HttpCode,
+  Delete,
   Param,
   Patch,
   Post,
+  Put,
   UseGuards,
   UseInterceptors,
   UploadedFile,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { FileInterceptor } from '@nestjs/platform-express';
 import {
   CreateUserDto,
@@ -17,16 +20,24 @@ import {
   LoginUserDto,
   RefreshTokenDto,
   ResetPasswordDto,
+  AddressDto,
+  FavoriteIdsDto,
   UpdateUserDto,
+  UpdateAddressDto,
+  UserPreferencesDto,
 } from './dto/user';
 import { UsersService } from './users.service';
 import { AuthGuard } from './auth.guard';
 import { CurrentUser } from './decorator/current-user.decorator';
+import { isAdminEmail } from './admin.guard';
 import { multerConfig } from '../config/multer';
 
 @Controller('users')
 export class UsersController {
-  constructor(private usersServices: UsersService) {}
+  constructor(
+    private usersServices: UsersService,
+    private configService: ConfigService,
+  ) {}
 
   @Post('/')
   async createUser(@Body() body: CreateUserDto) {
@@ -69,7 +80,10 @@ export class UsersController {
   @UseGuards(AuthGuard)
   @Get('/me')
   async me(@CurrentUser() user: { sub: string }) {
-    return await this.usersServices.findById(user.sub);
+    const me = await this.usersServices.findById(user.sub);
+    // Só diz à web se mostra o painel de administração: quem decide o acesso
+    // é o AdminGuard, em cada pedido aos endpoints /admin
+    return { ...me, is_admin: isAdminEmail(this.configService, me.email) };
   }
 
   // Endpoint to get the other user's information
@@ -111,5 +125,78 @@ export class UsersController {
     @UploadedFile() file: Express.Multer.File,
   ) {
     return await this.usersServices.uploadAvatar(user.sub, file);
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('/me/preferences')
+  async getMyPreferences(@CurrentUser() user: { sub: string }) {
+    return this.usersServices.getPreferences(user.sub);
+  }
+
+  @UseGuards(AuthGuard)
+  @Patch('/me/preferences')
+  async updateMyPreferences(
+    @CurrentUser() user: { sub: string },
+    @Body() body: UserPreferencesDto,
+  ) {
+    return this.usersServices.updatePreferences(user.sub, body);
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('/me/addresses')
+  async getMyAddresses(@CurrentUser() user: { sub: string }) {
+    return this.usersServices.listAddresses(user.sub);
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('/me/addresses')
+  async createAddress(
+    @CurrentUser() user: { sub: string },
+    @Body() body: AddressDto,
+  ) {
+    return this.usersServices.createAddress(user.sub, body);
+  }
+
+  @UseGuards(AuthGuard)
+  @Patch('/me/addresses/:id')
+  async updateAddress(
+    @CurrentUser() user: { sub: string },
+    @Param('id') id: string,
+    @Body() body: UpdateAddressDto,
+  ) {
+    return this.usersServices.updateAddress(user.sub, id, body);
+  }
+
+  @UseGuards(AuthGuard)
+  @Delete('/me/addresses/:id')
+  async deleteAddress(
+    @CurrentUser() user: { sub: string },
+    @Param('id') id: string,
+  ) {
+    return this.usersServices.deleteAddress(user.sub, id);
+  }
+
+  @UseGuards(AuthGuard)
+  @Post('/me/addresses/:id/default')
+  async selectDefaultAddress(
+    @CurrentUser() user: { sub: string },
+    @Param('id') id: string,
+  ) {
+    return this.usersServices.setDefaultAddress(user.sub, id);
+  }
+
+  @UseGuards(AuthGuard)
+  @Get('/me/favorites')
+  async getMyFavorites(@CurrentUser() user: { sub: string }) {
+    return this.usersServices.getFavorites(user.sub);
+  }
+
+  @UseGuards(AuthGuard)
+  @Put('/me/favorites')
+  async setMyFavorites(
+    @CurrentUser() user: { sub: string },
+    @Body() body: FavoriteIdsDto,
+  ) {
+    return this.usersServices.setFavorites(user.sub, body);
   }
 }

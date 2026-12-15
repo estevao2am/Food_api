@@ -16,6 +16,7 @@ import { ProductService } from './product.service';
 import {
   CreateProductDto,
   ListProductsQueryDto,
+  SetProductAvailabilityDto,
   UpdateProductDto,
 } from './dto/product';
 import { CurrentUser } from '../users/decorator/current-user.decorator';
@@ -43,6 +44,13 @@ export class ProductController {
     return this.productService.findAllProducts(query);
   }
 
+  // Marketing: os pratos do dia de hoje dos restaurantes que os promovem
+  // (antes de ':id', que só aceita uuids)
+  @Get('daily')
+  async findDailyDishes() {
+    return this.productService.findDailyDishes();
+  }
+
   @Get(':id')
   async findProductById(@Param('id', ParseUUIDPipe) id: string) {
     return await this.productService.findProductById(id);
@@ -59,6 +67,17 @@ export class ProductController {
     @UploadedFile() file?: Express.Multer.File,
   ) {
     return await this.productService.updateProduct(id, user.sub, body, file);
+  }
+
+  // Só o dono da loja: "Esgotado hoje" (até ao fim do dia) ou de volta à venda
+  @UseGuards(AuthGuard)
+  @Patch(':id/availability')
+  async setAvailability(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() body: SetProductAvailabilityDto,
+    @CurrentUser() user: { sub: string },
+  ) {
+    return this.productService.setAvailability(id, user.sub, body.sold_out);
   }
 
   @UseGuards(AuthGuard)

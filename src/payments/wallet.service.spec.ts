@@ -4,10 +4,40 @@ import { OrderStatus, PaymentStatus } from '@prisma/client';
 import Stripe from 'stripe';
 
 import { WalletService } from './wallet.service';
+import { WalletStatusService } from './wallet-status.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { StripeService } from '../stripe/stripe.service';
 
 const REQUEST_ID = 'ad055968-f204-42ae-a557-0c1204dbd5ca';
+
+/** Uma foto PNG (só o cabeçalho conta para a verificação) com estas dimensões. */
+const photo = (name: string, width = 1600, height = 1000) => {
+  const buffer = Buffer.alloc(8 * 1024);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(buffer);
+  buffer.writeUInt32BE(13, 8);
+  buffer.write('IHDR', 12, 'ascii');
+  buffer.writeUInt32BE(width, 16);
+  buffer.writeUInt32BE(height, 20);
+  return {
+    buffer,
+    size: buffer.length,
+    originalname: `${name}.png`,
+  } as Express.Multer.File;
+};
+
+/** Um PDF digitalizado (sem palavra-passe). */
+const pdf = (name: string) => {
+  const buffer = Buffer.concat([
+    Buffer.from('%PDF-1.7\n'),
+    Buffer.alloc(8 * 1024, ' '),
+    Buffer.from('%%EOF'),
+  ]);
+  return {
+    buffer,
+    size: buffer.length,
+    originalname: `${name}.pdf`,
+  } as Express.Multer.File;
+};
 const UPDATED_AT = new Date('2026-10-15T17:00:00.000Z');
 
 /** Loja sem carteira, com o que a Coentros sabe dela e do dono. */
@@ -76,6 +106,13 @@ describe('WalletService', () => {
     store: { findUnique: jest.fn(), update: jest.fn() },
   };
   const autoPagingToArray = jest.fn();
+  // Estado da verificação e auditoria (testados em wallet-status.service.spec)
+  const walletStatus = {
+    apply: jest.fn(),
+    record: jest.fn(),
+    notifyBankAccountChanged: jest.fn(),
+    documentsSent: jest.fn(),
+  };
   const stripeClient = {
     v2: {
       core: {
@@ -214,11 +251,19 @@ describe('WalletService', () => {
       (fn: (client: typeof tx) => unknown) => fn(tx),
     );
     stripeClient.payouts.list.mockReturnValue({ autoPagingToArray });
+    walletStatus.apply.mockResolvedValue({ changed: false });
+    walletStatus.record.mockResolvedValue(undefined);
+    walletStatus.notifyBankAccountChanged.mockResolvedValue(undefined);
+    walletStatus.documentsSent.mockResolvedValue({
+      identity: false,
+      address: false,
+    });
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         WalletService,
         { provide: PrismaService, useValue: prisma },
+        { provide: WalletStatusService, useValue: walletStatus },
         {
           provide: StripeService,
           useValue: { getClient: () => stripeClient },
@@ -248,6 +293,7 @@ describe('WalletService', () => {
     postal_code: '1100-053',
     city: 'Lisboa',
     iban: 'PT50000201231234567890154',
+    resides_in_portugal: true as const,
     accept_terms: true as const,
   };
   const consent = { ip: '85.240.1.10', userAgent: 'Mozilla/5.0' };
@@ -562,18 +608,36 @@ describe('WalletService', () => {
       'acct_store',
       'ba_old',
     );
+    // Fica registado e o dono é avisado (só com os últimos 4 dígitos)
+    const last4 = activation.iban.replace(/\s/g, '').slice(-4);
+    expect(walletStatus.record).toHaveBeenCalledWith({
+      storeId: 'store_1',
+      actor: 'seller',
+      actorId: 'seller_1',
+      action: 'bank_account_changed',
+      details: { iban_last4: last4 },
+    });
+    expect(walletStatus.notifyBankAccountChanged).toHaveBeenCalledWith({
+      to: 'loja@example.pt',
+      recipientName: 'Ana',
+      storeId: 'store_1',
+      storeName: 'Padaria Artesanal',
+      last4,
+    });
 
     // Express: o IBAN só muda nas páginas do Stripe
     stripeClient.v2.core.accounts.retrieve.mockResolvedValue({
       ...v2Account(),
       dashboard: 'express',
     });
+    walletStatus.notifyBankAccountChanged.mockClear();
     await expect(
       service.updateBankAccount('seller_1', { iban: activation.iban }),
     ).rejects.toMatchObject({
       status: 409,
       response: { code: 'wallet_managed_by_stripe' },
     });
+    expect(walletStatus.notifyBankAccountChanged).not.toHaveBeenCalled();
   });
 
   it('envia o documento de identificação em nome da conta da loja', async () => {
@@ -587,16 +651,11 @@ describe('WalletService', () => {
     stripeClient.v2.core.accounts.retrieve.mockResolvedValue(
       v2Account({ status: 'pending' }),
     );
-    const file = (name: string) =>
-      ({
-        buffer: Buffer.from(name),
-        originalname: `${name}.jpg`,
-      }) as Express.Multer.File;
-
-    await service.uploadIdentityDocument(
+    await service.uploadDocument(
       'seller_1',
-      file('frente'),
-      file('verso'),
+      'identity',
+      photo('frente'),
+      photo('verso'),
     );
 
     expect(stripeClient.files.create).toHaveBeenCalledWith(
@@ -618,6 +677,80 @@ describe('WalletService', () => {
         },
       },
     );
+    // Fica registado, só com as referências dos ficheiros no Stripe
+    expect(walletStatus.record).toHaveBeenCalledWith({
+      storeId: 'store_1',
+      actor: 'seller',
+      actorId: 'seller_1',
+      action: 'identity_document_sent',
+      details: {
+        files: { front: 'file_front', back: 'file_back' },
+        kinds: { front: 'png', back: 'png' },
+      },
+    });
+  });
+
+  it('envia o comprovativo de morada como documento secundário da pessoa', async () => {
+    prisma.store.findUnique.mockResolvedValue({
+      id: 'store_1',
+      stripe_account_id: 'acct_store',
+    });
+    stripeClient.files.create.mockResolvedValueOnce({ id: 'file_bill' });
+    stripeClient.v2.core.accounts.retrieve.mockResolvedValue(
+      v2Account({ status: 'pending' }),
+    );
+
+    await service.uploadDocument('seller_1', 'address', pdf('fatura'));
+
+    expect(stripeClient.v2.core.accounts.update).toHaveBeenCalledWith(
+      'acct_store',
+      {
+        identity: {
+          individual: {
+            documents: {
+              secondary_verification: {
+                type: 'front_back',
+                front_back: { front: 'file_bill', back: undefined },
+              },
+            },
+          },
+        },
+      },
+    );
+    expect(walletStatus.record).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'address_document_sent',
+        details: {
+          files: { front: 'file_bill', back: null },
+          kinds: { front: 'pdf', back: null },
+        },
+      }),
+    );
+  });
+
+  it('recusa ficheiros que o Stripe não ia aceitar, sem os enviar', async () => {
+    prisma.store.findUnique.mockResolvedValue({
+      id: 'store_1',
+      stripe_account_id: 'acct_store',
+    });
+
+    // Um ficheiro de texto com o nome .jpg
+    await expect(
+      service.uploadDocument('seller_1', 'identity', {
+        buffer: Buffer.alloc(4096, 'a'),
+        size: 4096,
+        originalname: 'frente.jpg',
+      } as Express.Multer.File),
+    ).rejects.toMatchObject({
+      response: { code: 'invalid_document_file' },
+    });
+    // Uma foto tirada de longe (300 px)
+    await expect(
+      service.uploadDocument('seller_1', 'identity', photo('frente', 300, 200)),
+    ).rejects.toMatchObject({
+      response: { code: 'document_low_resolution' },
+    });
+    expect(stripeClient.files.create).not.toHaveBeenCalled();
   });
 
   it('diz ao checkout se a loja aceita pagamentos online', async () => {
@@ -676,9 +809,43 @@ describe('WalletService', () => {
       problem:
         'Não foi possível confirmar a sua identidade com os dados indicados. Envie uma foto do documento de identificação.',
       managed_by_stripe: false,
+      documents_sent: { identity: false, address: false },
       platform_fee_percent: 5,
     });
+    expect(walletStatus.documentsSent).toHaveBeenCalledWith('store_1');
   });
+
+  it.each([
+    [
+      'uma localidade fora de Portugal',
+      { city: 'Luanda' },
+      'address_outside_portugal',
+    ],
+    [
+      'um IBAN de fora da zona SEPA',
+      // IBAN angolano (dígito de controlo certo)
+      { iban: 'AO06004400006729503010102' },
+      'iban_country_unsupported',
+    ],
+    ['o NIF de uma empresa', { nif: '503504564' }, 'nif_not_personal'],
+  ])(
+    'recusa ativar a carteira com %s, antes de chamar o Stripe',
+    async (_case, change, code) => {
+      prisma.store.findUnique.mockResolvedValue(storeWithoutAccount);
+
+      await expect(
+        service.activateWallet(
+          'seller_1',
+          { ...activation, ...change },
+          consent,
+        ),
+      ).rejects.toMatchObject({ status: 400, response: { code } });
+      expect(stripeClient.v2.core.accounts.create).not.toHaveBeenCalled();
+      expect(
+        stripeClient.accounts.createExternalAccount,
+      ).not.toHaveBeenCalled();
+    },
+  );
 
   it('separa o saldo disponível, em liquidação e a receber', async () => {
     activeWallet({

@@ -32,6 +32,8 @@ const OTHER: Record<MessageSide, MessageSender> = {
  */
 const openOrders = (now: Date): Prisma.OrderWhereInput => ({
   status_history: { some: { status: { in: REACHED_STORE } } },
+  // Loja encerrada pelo dono (DELETE /store/me): já não há quem responda
+  AND: [{ order_stores: { none: { store: { deleted_at: { not: null } } } } }],
   OR: [
     {
       status: {

@@ -20,7 +20,8 @@ import { FileFieldsInterceptor } from '@nestjs/platform-express';
 import type { Request } from 'express';
 
 import { PaymentsService } from './payments.service';
-import { WalletService } from './wallet.service';
+import { type SellerDocument, WalletService } from './wallet.service';
+import { WalletStatusService } from './wallet-status.service';
 import type { TermsConsent } from './connect-account';
 import { ActivateWalletDto, BankAccountDto } from './dto/connect';
 import { ConfirmPaymentDto } from './dto/payment';
@@ -43,11 +44,26 @@ const termsConsent = (req: Request): TermsConsent => {
   };
 };
 
+type DocumentFiles = {
+  front?: Express.Multer.File[];
+  back?: Express.Multer.File[];
+};
+
+// Os dois lados (ou páginas) de um documento, em memória: vão direto para o Stripe
+const DOCUMENT_FILES = FileFieldsInterceptor(
+  [
+    { name: 'front', maxCount: 1 },
+    { name: 'back', maxCount: 1 },
+  ],
+  identityDocumentMulterConfig,
+);
+
 @Controller('payments')
 export class PaymentsController {
   constructor(
     private readonly paymentsService: PaymentsService,
     private readonly walletService: WalletService,
+    private readonly walletStatusService: WalletStatusService,
   ) {}
 
   /**
@@ -109,31 +125,45 @@ export class PaymentsController {
   @UseGuards(AuthGuard)
   @Post('connect/identity-document')
   @HttpCode(HttpStatus.OK)
-  @UseInterceptors(
-    FileFieldsInterceptor(
-      [
-        { name: 'front', maxCount: 1 },
-        { name: 'back', maxCount: 1 },
-      ],
-      identityDocumentMulterConfig,
-    ),
-  )
+  @UseInterceptors(DOCUMENT_FILES)
   async uploadIdentityDocument(
     @CurrentUser() user: { sub: string },
-    @UploadedFiles()
-    files: { front?: Express.Multer.File[]; back?: Express.Multer.File[] } = {},
+    @UploadedFiles() files: DocumentFiles = {},
+  ) {
+    return this.uploadDocument(user.sub, 'identity', files);
+  }
+
+  /** Comprovativo de morada (multipart: "front" e, se tiver 2 páginas, "back"). */
+  @UseGuards(AuthGuard)
+  @Post('connect/address-document')
+  @HttpCode(HttpStatus.OK)
+  @UseInterceptors(DOCUMENT_FILES)
+  async uploadAddressDocument(
+    @CurrentUser() user: { sub: string },
+    @UploadedFiles() files: DocumentFiles = {},
+  ) {
+    return this.uploadDocument(user.sub, 'address', files);
+  }
+
+  private uploadDocument(
+    userId: string,
+    document: SellerDocument,
+    files: DocumentFiles,
   ) {
     const front = files.front?.[0];
     if (!front) {
       throw new BadRequestException(
         errorBody(
           'document_front_missing',
-          'Envie a foto da frente do documento.',
+          document === 'identity'
+            ? 'Envie a foto da frente do documento.'
+            : 'Envie a foto ou o PDF do comprovativo de morada.',
         ),
       );
     }
-    return this.walletService.uploadIdentityDocument(
-      user.sub,
+    return this.walletService.uploadDocument(
+      userId,
+      document,
       front,
       files.back?.[0],
     );
@@ -169,6 +199,24 @@ export class PaymentsController {
     @Body() data: ConfirmPaymentDto,
   ) {
     return this.paymentsService.confirmPayment(user.sub, orderId, data);
+  }
+
+  /**
+   * Eventos v2 das contas das lojas (verificação, documentos pedidos,
+   * carteira suspensa). Outro destino de eventos no Stripe, com outro segredo
+   * (STRIPE_CONNECT_WEBHOOK_SECRET) e eventos "thin". Sem sessão: a assinatura
+   * prova que vem do Stripe.
+   */
+  @Post('webhook/connect')
+  @HttpCode(HttpStatus.OK)
+  async connectWebhook(
+    @Req() req: RawBodyRequest<Request>,
+    @Headers('stripe-signature') signature?: string,
+  ) {
+    return this.walletStatusService.handleEventNotification(
+      req.rawBody,
+      signature,
+    );
   }
 
   // Chamado pelo Stripe, sem sessão: a assinatura prova que vem dele

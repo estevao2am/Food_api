@@ -1,6 +1,8 @@
 import {
   BadRequestException,
   ConflictException,
+  HttpException,
+  HttpStatus,
   Injectable,
   Logger,
   NotFoundException,
@@ -20,15 +22,22 @@ import {
 
 import { errorBody } from '../common/http-error';
 import { PrismaService } from '../prisma/prisma.service';
-import { ListOrdersQueryDto, UpdateOrderStatusDto } from './dto/order';
+import {
+  ListOrdersQueryDto,
+  ReviewOrderDto,
+  UpdateOrderStatusDto,
+} from './dto/order';
 import { buyerSelect, orderInclude, releaseStock } from './order.helpers';
 import {
   CUSTOMER_CANCELLABLE,
   REACHED_STORE,
   canStoreMove,
 } from './order-status';
+import { checkPickupCode } from './pickup-code';
 
 const PAGE_SIZE = 10;
+/** O que a loja não vê de um pedido: o código de levantamento é do cliente. */
+const HIDDEN_FROM_STORE = { pickup_code: true } satisfies Prisma.OrderOmit;
 const SWEEP_INTERVAL_MS = 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 // Igual ao AUTO_CONFIRM_DAYS das apps
@@ -94,7 +103,8 @@ export class OrderService implements OnModuleInit, OnModuleDestroy {
       throw new NotFoundException('Pedido não encontrado');
     }
 
-    return order;
+    // A loja não vê o código de levantamento (é o cliente que o mostra)
+    return order.user_id === userId ? order : { ...order, pickup_code: null };
   }
 
   async cancelByCustomer(userId: string, orderId: string, reason?: string) {
@@ -136,6 +146,37 @@ export class OrderService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  async reviewCompletedOrder(
+    userId: string,
+    orderId: string,
+    data: ReviewOrderDto,
+  ) {
+    const order = await this.prismaService.order.findFirst({
+      where: { id: orderId, user_id: userId },
+      select: { id: true, status: true },
+    });
+    if (!order) throw new NotFoundException('Pedido não encontrado');
+    if (order.status !== OrderStatus.COMPLETED) {
+      throw new BadRequestException(
+        errorBody(
+          'order_not_completed',
+          'Só pode avaliar um pedido concluído.',
+        ),
+      );
+    }
+
+    return this.prismaService.order.update({
+      where: { id: order.id },
+      data: {
+        rating: data.rating,
+        review: data.review?.trim() || null,
+        // A lista de avaliações da loja ordena-se por isto
+        reviewed_at: new Date(),
+      },
+      include: orderInclude(),
+    });
+  }
+
   // ============================================
   // LOJA (VENDAS)
   // ============================================
@@ -151,6 +192,7 @@ export class OrderService implements OnModuleInit, OnModuleDestroy {
       },
       { ...orderInclude(store.id), user: buyerSelect },
       query.page,
+      HIDDEN_FROM_STORE,
     );
   }
 
@@ -160,6 +202,12 @@ export class OrderService implements OnModuleInit, OnModuleDestroy {
     data: UpdateOrderStatusDto,
   ) {
     const store = await this.findOwnStore(userId);
+
+    // Levantado: só com o código do cliente (fora da transação, para as
+    // tentativas erradas ficarem gravadas)
+    if (data.status === OrderStatus.COMPLETED) {
+      await this.verifyPickupCode(store.id, orderId, data.pickup_code);
+    }
 
     return this.prismaService.$transaction(async (tx) => {
       const order = await tx.order.findFirst({
@@ -205,8 +253,79 @@ export class OrderService implements OnModuleInit, OnModuleDestroy {
       return tx.order.findUniqueOrThrow({
         where: { id: order.id },
         include: { ...orderInclude(store.id), user: buyerSelect },
+        omit: HIDDEN_FROM_STORE,
       });
     });
+  }
+
+  /**
+   * O código que o cliente mostrou na loja (levantamento). Errado, conta a
+   * tentativa; muitas seguidas bloqueiam por uns minutos (pickup-code.ts).
+   */
+  private async verifyPickupCode(
+    storeId: string,
+    orderId: string,
+    code: string | undefined,
+  ) {
+    const order = await this.prismaService.order.findFirst({
+      where: {
+        id: orderId,
+        delivery_mode: DeliveryMode.PICKUP,
+        order_stores: { some: { store_id: storeId } },
+      },
+      select: {
+        id: true,
+        pickup_code: true,
+        pickup_code_attempts: true,
+        pickup_code_locked_until: true,
+      },
+    });
+    // Não é um levantamento desta loja: o resto da validação trata disso
+    if (!order) return;
+
+    const check = checkPickupCode(order, code);
+    switch (check.result) {
+      case 'ok':
+        return;
+      case 'missing':
+        throw new BadRequestException(
+          errorBody(
+            'pickup_code_required',
+            'Peça ao cliente o código de levantamento (está no pedido, na app).',
+          ),
+        );
+      case 'locked':
+        throw new HttpException(
+          errorBody(
+            'pickup_code_locked',
+            `Código errado demasiadas vezes. Tente outra vez daqui a ${check.minutesLeft} min.`,
+          ),
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      case 'wrong':
+        await this.prismaService.order.update({
+          where: { id: order.id },
+          data: {
+            pickup_code_attempts: check.attempts,
+            pickup_code_locked_until: check.lockUntil,
+          },
+        });
+        if (check.lockUntil) {
+          throw new HttpException(
+            errorBody(
+              'pickup_code_locked',
+              'Código errado demasiadas vezes. Tente outra vez daqui a 15 min.',
+            ),
+            HttpStatus.TOO_MANY_REQUESTS,
+          );
+        }
+        throw new BadRequestException(
+          errorBody(
+            'pickup_code_invalid',
+            `Código errado. Confirme com o cliente (${check.attemptsLeft === 1 ? 'resta 1 tentativa' : `restam ${check.attemptsLeft} tentativas`}).`,
+          ),
+        );
+    }
   }
 
   // ============================================
@@ -493,11 +612,13 @@ export class OrderService implements OnModuleInit, OnModuleDestroy {
     where: Prisma.OrderWhereInput,
     include: T,
     page: number,
+    omit?: Prisma.OrderOmit,
   ) {
     const [orders, total] = await Promise.all([
       this.prismaService.order.findMany({
         where,
         include,
+        omit,
         skip: (page - 1) * PAGE_SIZE,
         take: PAGE_SIZE,
         orderBy: { created_at: 'desc' },

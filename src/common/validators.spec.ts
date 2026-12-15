@@ -1,4 +1,7 @@
 import {
+  isForeignLocality,
+  isPersonalNif,
+  isSepaIban,
   isValidIban,
   isValidNif,
   normalizeIban,
@@ -49,5 +52,59 @@ describe('isValidNif', () => {
 
   it.each(['123456780', '12345678', 'abcdefghi'])('rejeita %s', (input) => {
     expect(isValidNif(input)).toBe(false);
+  });
+});
+
+describe('isSepaIban', () => {
+  it.each([
+    'PT50000201231234567890154',
+    'LT121000011101001000',
+    'DE89370400440532013000',
+  ])('aceita %s', (iban) => expect(isSepaIban(iban)).toBe(true));
+
+  it.each(['AO06004400006729503010102', 'BR1800360305000010009795493C1'])(
+    'recusa %s (fora da zona SEPA)',
+    (iban) => expect(isSepaIban(iban)).toBe(false),
+  );
+});
+
+describe('isPersonalNif', () => {
+  it.each(['123456789', '234567899', '301234567', '451234567'])(
+    'aceita o NIF pessoal %s',
+    (nif) => expect(isPersonalNif(nif)).toBe(true),
+  );
+
+  it.each(['503504564', '600000000', '980000000', '701234567'])(
+    'recusa o NIF de empresa %s',
+    (nif) => expect(isPersonalNif(nif)).toBe(false),
+  );
+});
+
+describe('isForeignLocality', () => {
+  it.each([
+    'Luanda',
+    '  LUANDA ',
+    'Kilamba Kiaxi',
+    'Maputo, Moçambique',
+    'Guiné-Bissau',
+    'São Paulo',
+    'Luanda - Angola',
+    'Timor-Leste',
+  ])('reconhece "%s" como fora de Portugal', (city) => {
+    expect(isForeignLocality(city)).toBe(true);
+  });
+
+  it.each([
+    'Lisboa',
+    'Vila Nova de Gaia',
+    'Montemor-o-Novo',
+    'Praia da Vitória',
+    'Belém',
+    'Mindelo',
+    'Salvador',
+    'Póvoa de Varzim',
+    'Angra do Heroísmo',
+  ])('aceita "%s"', (city) => {
+    expect(isForeignLocality(city)).toBe(false);
   });
 });

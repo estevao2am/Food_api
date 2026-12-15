@@ -15,9 +15,16 @@ import {
 
 import { errorBody } from '../common/http-error';
 import { PrismaService } from '../prisma/prisma.service';
+import { dishDayError, isSoldOut } from '../product/dish';
 import { isOpenAt, storeStatus } from '../store/opening-hours';
+import { isRestaurantCategory } from '../store/restaurant';
 import { availabilityOf } from '../store/store.service';
+import {
+  effectivePrice,
+  runningPromotions,
+} from '../promotion/promotion-price';
 import { CheckoutDto } from './dto/order';
+import { newPickupCode } from './pickup-code';
 import {
   orderInclude,
   recalculateOrderTotals,
@@ -28,7 +35,8 @@ const DEFAULT_PAYMENT_TIMEOUT_MINUTES = 30;
 
 /**
  * O carrinho é um pedido CART por utilizador, com produtos de várias lojas.
- * Até ao checkout segue os preços atuais dos produtos e não reserva stock.
+ * Até ao checkout segue os preços atuais dos produtos (com a promoção que
+ * estiver a decorrer) e não reserva stock.
  */
 @Injectable()
 export class CartService {
@@ -52,7 +60,10 @@ export class CartService {
     return this.prismaService.$transaction(async (tx) => {
       const product = await tx.product.findUnique({
         where: { id: productId },
-        include: { store: { select: { owner_id: true } } },
+        include: {
+          store: { select: { owner_id: true } },
+          promotions: runningPromotions(new Date()),
+        },
       });
 
       if (!product || !product.is_active) {
@@ -101,7 +112,7 @@ export class CartService {
           order_store_id: orderStore.id,
           product_id: product.id,
           quantity,
-          unit_price: product.price,
+          unit_price: effectivePrice(product.price, product.promotions),
         },
         update: { quantity: newQuantity },
       });
@@ -190,7 +201,11 @@ export class CartService {
             order_id_store_id: { order_id: cart.id, store_id: data.store_id },
           },
           include: {
-            items: { include: { product: { select: { name: true } } } },
+            items: {
+              include: {
+                product: { select: { name: true, available_days: true } },
+              },
+            },
           },
         }));
 
@@ -201,6 +216,21 @@ export class CartService {
       }
 
       await this.assertStoreTakesOrder(tx, data);
+
+      // Pratos do dia: têm de se servir no dia do levantamento (marcado, ou hoje)
+      const servedAt =
+        data.delivery_mode === DeliveryMode.PICKUP && data.pickup_at
+          ? new Date(data.pickup_at)
+          : new Date();
+      const dayError = dishDayError(
+        orderStore.items.map((item) => item.product),
+        servedAt,
+      );
+      if (dayError) {
+        throw new BadRequestException(
+          errorBody('dish_not_served_that_day', dayError),
+        );
+      }
 
       if (
         data.expected_total !== undefined &&
@@ -229,6 +259,8 @@ export class CartService {
           delivery_mode: data.delivery_mode,
           payment_method: data.payment_method,
           pickup_at: data.pickup_at ? new Date(data.pickup_at) : null,
+          // Levantar na loja: o código que o cliente mostra ao levantar
+          pickup_code: shipping ? null : newPickupCode(),
           delivery_address: shipping ? data.delivery_address!.trim() : null,
           delivery_latitude: shipping ? data.delivery_latitude : null,
           delivery_longitude: shipping ? data.delivery_longitude : null,
@@ -302,6 +334,15 @@ export class CartService {
   }
 
   private assertStock(product: Product, quantity: number) {
+    if (isSoldOut(product)) {
+      throw new BadRequestException(
+        errorBody('product_sold_out', `"${product.name}" está esgotado hoje.`),
+      );
+    }
+    // Um prato feito na hora não conta unidades
+    if (!product.track_stock) {
+      return;
+    }
     if (quantity > product.stock) {
       throw new BadRequestException(
         errorBody(
@@ -316,7 +357,8 @@ export class CartService {
 
   /**
    * Põe o carrinho em dia com os produtos: tira os que foram apagados,
-   * atualiza os preços e as lojas vazias, recalcula os totais e devolve-o.
+   * atualiza os preços (com a promoção que estiver a decorrer: começa ou
+   * acaba sozinha) e as lojas vazias, recalcula os totais e devolve-o.
    */
   private async refreshCart(tx: Prisma.TransactionClient, cartId: string) {
     await tx.orderItem.deleteMany({
@@ -328,14 +370,19 @@ export class CartService {
 
     const items = await tx.orderItem.findMany({
       where: { order_store: { order_id: cartId } },
-      include: { product: { select: { price: true } } },
+      include: {
+        product: {
+          select: { price: true, promotions: runningPromotions(new Date()) },
+        },
+      },
     });
 
     for (const item of items) {
-      if (item.unit_price !== item.product.price) {
+      const price = effectivePrice(item.product.price, item.product.promotions);
+      if (item.unit_price !== price) {
         await tx.orderItem.update({
           where: { id: item.id },
-          data: { unit_price: item.product.price },
+          data: { unit_price: price },
         });
       }
     }
@@ -355,7 +402,8 @@ export class CartService {
   /**
    * Só se encomenda a uma loja aberta: dentro do horário, sem pausa, fora dos
    * encerramentos e sem estar fechada até reabrir. Uma hora de levantamento
-   * marcada tem de ser no futuro e dentro do horário.
+   * marcada tem de ser no futuro e dentro do horário. Os restaurantes só
+   * fazem pedidos para levantar (a comida não vai por transportadora).
    */
   private async assertStoreTakesOrder(
     tx: Prisma.TransactionClient,
@@ -364,6 +412,7 @@ export class CartService {
     const store = await tx.store.findUnique({
       where: { id: data.store_id },
       select: {
+        category: true,
         opening_hours: true,
         closures: true,
         paused_until: true,
@@ -373,6 +422,18 @@ export class CartService {
     if (!store) {
       throw new NotFoundException(
         errorBody('store_not_found', 'Loja não encontrada.'),
+      );
+    }
+
+    if (
+      data.delivery_mode === DeliveryMode.SHIPPING &&
+      isRestaurantCategory(store.category)
+    ) {
+      throw new BadRequestException(
+        errorBody(
+          'shipping_not_available',
+          'Este restaurante só tem pedidos para levantar.',
+        ),
       );
     }
 

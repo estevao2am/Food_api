@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { PaymentsController } from './payments.controller';
 import { PaymentsService } from './payments.service';
 import { WalletService } from './wallet.service';
+import { WalletStatusService } from './wallet-status.service';
 import { AuthGuard } from '../users/auth.guard';
 
 describe('PaymentsController', () => {
@@ -13,6 +14,7 @@ describe('PaymentsController', () => {
       providers: [
         { provide: PaymentsService, useValue: {} },
         { provide: WalletService, useValue: {} },
+        { provide: WalletStatusService, useValue: {} },
       ],
     })
       .overrideGuard(AuthGuard)

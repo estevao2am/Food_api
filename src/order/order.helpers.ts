@@ -2,6 +2,7 @@ import { ConflictException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 
 import { errorBody } from '../common/http-error';
+import { isSoldOut } from '../product/dish';
 
 /** Relações devolvidas com um pedido. `storeId` limita às linhas dessa loja. */
 export const orderInclude = (storeId?: string) =>
@@ -38,12 +39,33 @@ type StockLine = {
 const byProduct = <T extends { product_id: string }>(lines: T[]) =>
   [...lines].sort((a, b) => a.product_id.localeCompare(b.product_id));
 
-/** Tira as unidades do stock. Falha (e desfaz a transação) se alguma faltar. */
+/**
+ * Tira as unidades do stock. Falha (e desfaz a transação) se alguma faltar,
+ * ou se o produto estiver esgotado hoje. Os que não contam unidades (pratos
+ * feitos na hora) só têm de estar à venda.
+ */
 export async function reserveStock(
   tx: Prisma.TransactionClient,
   lines: StockLine[],
+  now: Date = new Date(),
 ) {
   for (const line of byProduct(lines)) {
+    const product = await tx.product.findUnique({
+      where: { id: line.product_id },
+      select: { track_stock: true, sold_out_until: true },
+    });
+    if (product && isSoldOut(product, now)) {
+      throw new ConflictException(
+        errorBody(
+          'product_sold_out',
+          `"${line.product.name}" está esgotado hoje.`,
+        ),
+      );
+    }
+    if (product && !product.track_stock) {
+      continue;
+    }
+
     const { count } = await tx.product.updateMany({
       where: {
         id: line.product_id,
@@ -64,14 +86,14 @@ export async function reserveStock(
   }
 }
 
-/** Devolve ao stock as unidades de um pedido cancelado. */
+/** Devolve ao stock as unidades de um pedido cancelado (só dos que as contam). */
 export async function releaseStock(
   tx: Prisma.TransactionClient,
   lines: Omit<StockLine, 'product'>[],
 ) {
   for (const line of byProduct(lines)) {
-    await tx.product.update({
-      where: { id: line.product_id },
+    await tx.product.updateMany({
+      where: { id: line.product_id, track_stock: true },
       data: { stock: { increment: line.quantity } },
     });
   }

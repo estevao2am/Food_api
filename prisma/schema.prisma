@@ -20,16 +20,66 @@ model User {
   avatar_url String?
 
   store          Store?
+  // Começou a criar uma loja ou restaurante e ainda não acabou
+  store_draft    StoreDraft?
   refresh_tokens RefreshToken[]
   orders         Order[]
 
   // Conversas com lojas (como cliente)
   conversations Conversation[]
 
+  // Mesas pedidas a restaurantes
+  reservations Reservation[]
+  addresses    UserAddress[]
+  favorites    UserFavorite[]
+
+  // Preferências usadas pela montra e pelo onboarding.
+  username      String?  @unique
+  city          String?
+  origins       String[] @default([])
+  interests     String[] @default([])
+  wants_to_sell Boolean  @default(false)
+  onboarded     Boolean  @default(false)
+
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
 
   @@map("users")
+}
+
+model UserAddress {
+  id          String   @id @default(uuid())
+  user_id     String
+  user        User     @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  label       String   @db.VarChar(24)
+  street      String   @db.VarChar(200)
+  details     String?  @db.VarChar(200)
+  postal_code String   @db.VarChar(8)
+  city        String   @db.VarChar(100)
+  is_default  Boolean  @default(false)
+  created_at  DateTime @default(now())
+  updated_at  DateTime @updatedAt
+
+  @@index([user_id, is_default])
+  @@map("user_addresses")
+}
+
+model UserFavorite {
+  id          String       @id @default(uuid())
+  user_id     String
+  user        User         @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  target_type FavoriteType
+  target_id   String
+  created_at  DateTime     @default(now())
+
+  @@unique([user_id, target_type, target_id])
+  @@index([user_id, target_type])
+  @@map("user_favorites")
+}
+
+enum FavoriteType {
+  STORE
+  PRODUCT
 }
 
 // ==============================
@@ -106,13 +156,94 @@ model Store {
   // Fechada até o dono reabrir
   temporarily_closed Boolean   @default(false)
 
-  owner_id String @unique
+  // Restaurantes (lojas da categoria "Restaurante"; ver src/store/restaurant.ts)
+  // Tipo de cozinha (ex.: "Angolana", "Grelhados")
+  cuisine                    String?
+  // Preço médio: 1 (€) a 4 (€€€€)
+  price_level                Int?
+  // Tempo médio para preparar um pedido para levantar
+  prep_minutes               Int?
+  // Aceita pedidos de reserva de mesa
+  accepts_reservations       Boolean @default(false)
+  // Pessoas por reserva, no máximo
+  max_party_size             Int     @default(8)
+  // Reservas (ver src/reservations/reservation-rules.ts)
+  // Confirma sozinho os pedidos que cabem na lotação (o cliente fica logo com mesa)
+  reservations_auto_confirm  Boolean @default(false)
+  // Pessoas que podem chegar na mesma meia hora (null = sem limite)
+  reservation_slot_capacity  Int?
+  // Antecedência mínima de um pedido de mesa
+  reservation_notice_minutes Int     @default(60)
+  // Até quantos dias antes se pode reservar
+  reservation_days_ahead     Int     @default(30)
 
-  owner User @relation(fields: [owner_id], references: [id], onDelete: Cascade)
+  // A casa (o que um restaurante mostra à porta)
+  // A história da casa, contada pelo dono
+  story           String?
+  // Aberto desde (ano)
+  founded_year    Int?
+  // Quem cozinha (ex.: "Dona Rosa")
+  chef_name       String?
+  // Lugares sentados
+  seats           Int?
+  // Como chegar (ex.: "Metro Intendente, a 2 minutos")
+  directions      String?
+  // Serviços da casa: terrace, wifi, accessible… (ver src/store/restaurant.ts)
+  amenities       String[] @default([])
+  // Pagamentos aceites no local: cash, multibanco, mbway…
+  payment_options String[] @default([])
+  // Fotos do espaço (URLs no Cloudinary), pela ordem
+  gallery         String[] @default([])
+
+  // Contactos
+  phone     String?
+  whatsapp  String?
+  // Sem o "@"
+  instagram String?
+  website   String?
+
+  // Menu do dia (ex.: 9,50 € · "Sopa, prato, bebida e café" · "Dias úteis, ao almoço")
+  set_menu_price    Int?
+  set_menu_includes String?
+  set_menu_when     String?
+
+  // Encomendas para festas e eventos (batizados, aniversários…)
+  catering       Boolean @default(false)
+  catering_notes String?
+
+  // Marketing: os pratos do dia de hoje em destaque no início da app
+  promote_daily_dish Boolean @default(false)
+  // A frase do destaque (ex.: "Com sumo de bissap grátis")
+  daily_dish_tagline String?
+
+  // null: a loja foi encerrada pelo dono (ver deleted_at), que fica livre
+  // para abrir outra
+  owner_id String? @unique
+
+  owner User? @relation(fields: [owner_id], references: [id], onDelete: Cascade)
+
+  // Encerrada pelo dono (DELETE /store/me) com encomendas ou reservas no
+  // histórico: fica para os clientes verem o que compraram, mas sai da
+  // montra, não recebe pedidos e não tem dono. Sem histórico, apaga-se.
+  deleted_at DateTime?
+
+  // As transportadoras com que envia (ver src/store/shipping.ts): a
+  // predefinida está sempre; vazio = nunca escolheu, trabalha com todas
+  shipping_carriers String[] @default([])
 
   stripe_account_id String? @unique
 
-  products Product[]
+  // Carteira: o estado da verificação no Stripe (cópia, atualizada pelos
+  // webhooks das contas e sempre que o vendedor abre a carteira). Serve a
+  // administração e para só avisar o vendedor quando alguma coisa muda.
+  wallet_status     WalletVerification @default(NOT_STARTED)
+  // O que o Stripe pede ao vendedor (ex.: "identity_document", "address_document")
+  wallet_missing    String[]           @default([])
+  wallet_checked_at DateTime?
+  wallet_audit      WalletAuditLog[]
+
+  products   Product[]
+  promotions Promotion[]
 
   // Os pedidos desta loja, que podem estar em diferentes status (carrinho, pendente, pago, etc.)
   order_stores OrderStore[]
@@ -120,10 +251,89 @@ model Store {
   // Conversas com clientes
   conversations Conversation[]
 
+  // Restaurantes: as secções da ementa e as reservas de mesa
+  menu_sections MenuSection[]
+  reservations  Reservation[]
+
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
 
   @@map("stores")
+}
+
+// ==============================
+// MENU SECTION
+// ==============================
+// Secções da ementa de um restaurante (Entradas, Pratos, Sobremesas…), pela
+// ordem de `position`. Apagar uma secção deixa os pratos sem secção.
+model MenuSection {
+  id String @id @default(uuid())
+
+  store_id String
+  store    Store  @relation(fields: [store_id], references: [id], onDelete: Cascade)
+
+  name     String
+  position Int
+
+  products Product[]
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  @@index([store_id])
+  @@map("menu_sections")
+}
+
+// ==============================
+// RESERVATION
+// ==============================
+// Pedido de mesa a um restaurante: o restaurante confirma ou recusa (ou
+// confirma sozinho, se tiver a confirmação automática); depois da hora,
+// marca se o cliente veio. Ver src/reservations/reservation-rules.ts.
+enum ReservationStatus {
+  PENDING // à espera da resposta do restaurante
+  CONFIRMED
+  DECLINED // recusada pelo restaurante
+  CANCELLED // pelo cliente, ou pelo restaurante depois de a confirmar
+  EXPIRED // passou a hora sem o restaurante responder
+  COMPLETED // o cliente veio
+  NO_SHOW // o cliente não apareceu
+}
+
+model Reservation {
+  id String @id @default(uuid())
+
+  store_id String
+  store    Store  @relation(fields: [store_id], references: [id], onDelete: Cascade)
+
+  // Quem pediu na app; null numa reserva registada pelo restaurante (ex.: por telefone)
+  user_id        String?
+  user           User?   @relation(fields: [user_id], references: [id], onDelete: Cascade)
+  // Nome de quem vem, nas reservas registadas pelo restaurante
+  guest_name     String?
+  // Telefone para o restaurante contactar quem reservou
+  contact_phone  String?
+  // Registada pelo próprio restaurante (telefone, ao balcão)
+  added_by_store Boolean @default(false)
+
+  starts_at  DateTime
+  party_size Int
+  // Pedido do cliente (ex.: "cadeira de bebé")
+  notes      String?
+
+  status      ReservationStatus @default(PENDING)
+  // Motivo do restaurante ao recusar ou cancelar
+  status_note String?
+
+  // Quando se enviou o lembrete ao cliente (só um)
+  reminder_sent_at DateTime?
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  @@index([store_id, starts_at])
+  @@index([user_id])
+  @@map("reservations")
 }
 
 // ==============================
@@ -156,9 +366,27 @@ model Product {
   price       Int
   image_url   String?
 
-  store_id String
+  store_id       String
   // Unidades à venda. O checkout reserva-as; voltam se o pedido for cancelado.
-  stock    Int    @default(0)
+  stock          Int       @default(0)
+  // false: não conta unidades (ex.: um prato feito na hora); vale `sold_out_until`
+  track_stock    Boolean   @default(true)
+  // "Esgotado hoje": não se pode encomendar até esta hora
+  sold_out_until DateTime?
+
+  // Restaurantes: a secção da ementa e a ficha do prato
+  menu_section_id String?
+  menu_section    MenuSection? @relation(fields: [menu_section_id], references: [id], onDelete: SetNull)
+  // Alergénios (os 14 da UE: ver src/product/dish.ts)
+  allergens       String[]     @default([])
+  // vegetarian, vegan, gluten_free, lactose_free, spicy
+  dietary         String[]     @default([])
+  // Dose para quantas pessoas
+  serves          Int?
+  // Prato do dia: só se serve nestes dias da semana ("mon"…"sun"). Vazio = todos os dias
+  available_days  String[]     @default([])
+  // Especialidade da casa: em destaque no perfil do restaurante
+  is_specialty    Boolean      @default(false)
 
   // Apagar um produto só o desativa: os pedidos antigos continuam a apontar para ele
   is_active Boolean @default(true)
@@ -172,12 +400,50 @@ model Product {
   // Os itens de pedido que incluem este produto
   order_items OrderItem[]
 
+  // Promoções (a que está a decorrer muda o preço cobrado)
+  promotions Promotion[]
+
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
 
   @@index([store_id])
   @@index([category_id])
+  @@index([menu_section_id])
   @@map("products")
+}
+
+// ==============================
+// PROMOTION
+// ==============================
+// Um produto em promoção: uma percentagem de desconto ou um preço
+// promocional, entre duas datas. Conta enquanto estiver ligada e dentro das
+// datas: o preço com desconto é o que se mostra e o que se cobra (carrinho e
+// checkout). Um produto não tem duas promoções ligadas nas mesmas datas.
+model Promotion {
+  id String @id @default(uuid())
+
+  product_id String
+  product    Product @relation(fields: [product_id], references: [id], onDelete: Cascade)
+  // A loja do produto (para listar as promoções de uma loja)
+  store_id   String
+  store      Store   @relation(fields: [store_id], references: [id], onDelete: Cascade)
+
+  // Uma das duas: a percentagem (1 a 90) ou o preço promocional, em cêntimos
+  discount_percent Int?
+  promo_price      Int?
+
+  starts_at DateTime
+  ends_at   DateTime
+  // Desligada pelo dono: deixa de contar, mas continua na lista
+  is_active Boolean  @default(true)
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  @@index([product_id, is_active, ends_at])
+  @@index([is_active, starts_at, ends_at])
+  @@index([store_id, created_at])
+  @@map("promotions")
 }
 
 // ==============================
@@ -209,6 +475,14 @@ model Order {
   payment_method PaymentMethod?
   pickup_at      DateTime?
 
+  // Levantamento (como na Uber Eats e na Glovo): o código de 4 algarismos que
+  // o cliente mostra na loja. A loja escreve-o para dar o pedido como
+  // levantado; a API nunca o envia à loja. Muitas tentativas erradas
+  // bloqueiam por uns minutos (ver order/pickup-code.ts).
+  pickup_code              String?   @db.VarChar(4)
+  pickup_code_attempts     Int       @default(0)
+  pickup_code_locked_until DateTime?
+
   // Entrega (obrigatória no envio; no levantamento é a morada da loja)
   delivery_address      String?
   delivery_latitude     Float?
@@ -226,6 +500,10 @@ model Order {
 
   // Pedido pago e cancelado: o dinheiro tem de voltar ao cliente
   refund_status RefundStatus?
+  // A avaliação do cliente (1 a 5), depois de concluído; conta na média da loja
+  rating        Int?
+  review        String?       @db.VarChar(1000)
+  reviewed_at   DateTime?
 
   // Tentativas de cobrança no Stripe
   payments Payment[]
@@ -463,6 +741,61 @@ enum PaymentStatus {
 
 enum VerificationPurpose {
   PASSWORD_RESET
+}
+
+// Estado da carteira de uma loja (ver src/payments/connect-account.ts)
+enum WalletVerification {
+  NOT_STARTED // ainda sem conta no Stripe
+  PENDING // dados enviados, o Stripe está a verificar
+  ACTION_REQUIRED // o Stripe pede dados ou documentos ao vendedor
+  VERIFIED // recebe as vendas e levanta o saldo
+  RESTRICTED // o Stripe suspendeu e o vendedor não o resolve sozinho
+  CLOSED // conta fechada no Stripe
+}
+
+// Registo de auditoria da carteira: quem fez o quê (vendedor, Stripe ou
+// administração). Sem dados pessoais: nunca guarda o NIF, o IBAN completo
+// nem os documentos (só os ids dos ficheiros no Stripe e os últimos dígitos).
+model WalletAuditLog {
+  id       String @id @default(uuid())
+  store_id String
+  store    Store  @relation(fields: [store_id], references: [id], onDelete: Cascade)
+
+  // "seller", "stripe" ou "admin"
+  actor    String  @db.VarChar(16)
+  // O utilizador (vendedor ou administrador); null quando foi o Stripe
+  actor_id String?
+  // Ex.: "wallet_activated", "identity_document_sent", "status_changed"
+  action   String  @db.VarChar(48)
+  details  Json?
+  ip       String? @db.VarChar(64)
+
+  created_at DateTime @default(now())
+
+  @@index([store_id, created_at])
+  @@map("wallet_audit_logs")
+}
+
+// Quem começou a criar uma loja ou restaurante e não acabou. Um dia depois
+// da última alteração recebe um lembrete ("Ainda pretende criar a sua
+// loja?"), uma só vez. Apaga-se quando a loja é criada.
+model StoreDraft {
+  user_id String @id
+  user    User   @relation(fields: [user_id], references: [id], onDelete: Cascade)
+
+  // Para onde vai o lembrete (o da conta, ou outro que a pessoa indicou)
+  email String  @db.VarChar(254)
+  // "store" ou "restaurant"
+  kind  String  @db.VarChar(16)
+  name  String? @db.VarChar(100)
+
+  reminder_sent_at DateTime?
+
+  created_at DateTime @default(now())
+  updated_at DateTime @updatedAt
+
+  @@index([reminder_sent_at, updated_at])
+  @@map("store_drafts")
 }
 
 enum MessageSender {

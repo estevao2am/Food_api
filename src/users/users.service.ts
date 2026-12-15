@@ -4,20 +4,25 @@ import {
   NotFoundException,
   UnauthorizedException,
   BadRequestException,
+  ConflictException,
 } from '@nestjs/common';
 
 import {
   CreateUserDto,
   ForgotPasswordDto,
+  AddressDto,
+  FavoriteIdsDto,
   LoginUserDto,
   ResetPasswordDto,
   UpdateUserDto,
+  UpdateAddressDto,
+  UserPreferencesDto,
 } from './dto/user';
 
 import { PrismaService } from '../prisma/prisma.service';
 
 import * as bcrypt from 'bcrypt';
-import { VerificationPurpose } from '@prisma/client';
+import { FavoriteType, Prisma, VerificationPurpose } from '@prisma/client';
 import { MailService } from '../config/mail/MailService';
 import { Readable } from 'stream';
 import cloudinary from '../config/cloudinary ';
@@ -53,6 +58,9 @@ export class UsersService {
     const user = await this.prismaService.user.create({
       data: {
         ...data,
+        ...(data.username
+          ? { username: data.username.trim().toLowerCase() }
+          : {}),
         password: hashedPassword,
       },
     });
@@ -209,12 +217,214 @@ export class UsersService {
     }
 
     return this.prismaService.user.update({
-      where: {
-        id,
-      },
+      where: { id },
       data,
       omit: { password: true },
     });
+  }
+
+  async getPreferences(userId: string) {
+    const user = await this.prismaService.user.findUnique({
+      where: { id: userId },
+      select: {
+        username: true,
+        city: true,
+        origins: true,
+        interests: true,
+        wants_to_sell: true,
+        onboarded: true,
+      },
+    });
+    if (!user) throw new NotFoundException('Utilizador não encontrado');
+    return user;
+  }
+
+  async updatePreferences(userId: string, data: UserPreferencesDto) {
+    try {
+      return await this.prismaService.user.update({
+        where: { id: userId },
+        data: {
+          ...(data.username !== undefined
+            ? { username: data.username.trim().toLowerCase() }
+            : {}),
+          ...(data.city !== undefined ? { city: data.city.trim() } : {}),
+          ...(data.origins !== undefined
+            ? { origins: [...new Set(data.origins)] }
+            : {}),
+          ...(data.interests !== undefined
+            ? { interests: [...new Set(data.interests)] }
+            : {}),
+          ...(data.wants_to_sell !== undefined
+            ? { wants_to_sell: data.wants_to_sell }
+            : {}),
+          ...(data.onboarded !== undefined
+            ? { onboarded: data.onboarded }
+            : {}),
+        },
+        select: {
+          username: true,
+          city: true,
+          origins: true,
+          interests: true,
+          wants_to_sell: true,
+          onboarded: true,
+        },
+      });
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException('Este nome de utilizador já está em uso.');
+      }
+      throw error;
+    }
+  }
+
+  listAddresses(userId: string) {
+    return this.prismaService.userAddress.findMany({
+      where: { user_id: userId },
+      orderBy: [{ is_default: 'desc' }, { created_at: 'asc' }],
+    });
+  }
+
+  async createAddress(userId: string, data: AddressDto) {
+    return this.prismaService.$transaction(async (tx) => {
+      await tx.userAddress.updateMany({
+        where: { user_id: userId },
+        data: { is_default: false },
+      });
+      return tx.userAddress.create({
+        data: {
+          user_id: userId,
+          label: data.label,
+          street: data.street.trim(),
+          details: data.details?.trim() || null,
+          postal_code: data.postal_code,
+          city: data.city.trim(),
+          is_default: true,
+        },
+      });
+    });
+  }
+
+  async updateAddress(userId: string, id: string, data: UpdateAddressDto) {
+    const existing = await this.prismaService.userAddress.findFirst({
+      where: { id, user_id: userId },
+      select: { id: true },
+    });
+    if (!existing) throw new NotFoundException('Morada não encontrada');
+
+    return this.prismaService.userAddress.update({
+      where: { id },
+      data: {
+        ...(data.label !== undefined ? { label: data.label } : {}),
+        ...(data.street !== undefined ? { street: data.street.trim() } : {}),
+        ...(data.details !== undefined
+          ? { details: data.details.trim() || null }
+          : {}),
+        ...(data.postal_code !== undefined
+          ? { postal_code: data.postal_code }
+          : {}),
+        ...(data.city !== undefined ? { city: data.city.trim() } : {}),
+      },
+    });
+  }
+
+  async deleteAddress(userId: string, id: string) {
+    return this.prismaService.$transaction(async (tx) => {
+      const existing = await tx.userAddress.findFirst({
+        where: { id, user_id: userId },
+      });
+      if (!existing) throw new NotFoundException('Morada não encontrada');
+
+      await tx.userAddress.delete({ where: { id } });
+      if (existing.is_default) {
+        const next = await tx.userAddress.findFirst({
+          where: { user_id: userId },
+          orderBy: { created_at: 'asc' },
+        });
+        if (next) {
+          await tx.userAddress.update({
+            where: { id: next.id },
+            data: { is_default: true },
+          });
+        }
+      }
+      return { message: 'Morada eliminada.' };
+    });
+  }
+
+  async setDefaultAddress(userId: string, id: string) {
+    return this.prismaService.$transaction(async (tx) => {
+      const address = await tx.userAddress.findFirst({
+        where: { id, user_id: userId },
+        select: { id: true },
+      });
+      if (!address) throw new NotFoundException('Morada não encontrada');
+
+      await tx.userAddress.updateMany({
+        where: { user_id: userId },
+        data: { is_default: false },
+      });
+      return tx.userAddress.update({
+        where: { id },
+        data: { is_default: true },
+      });
+    });
+  }
+
+  async getFavorites(userId: string) {
+    const rows = await this.prismaService.userFavorite.findMany({
+      where: { user_id: userId },
+      select: { target_type: true, target_id: true },
+      orderBy: { created_at: 'asc' },
+    });
+    return {
+      stores: rows
+        .filter((item) => item.target_type === FavoriteType.STORE)
+        .map((item) => item.target_id),
+      products: rows
+        .filter((item) => item.target_type === FavoriteType.PRODUCT)
+        .map((item) => item.target_id),
+    };
+  }
+
+  async setFavorites(userId: string, data: FavoriteIdsDto) {
+    const stores = [...new Set(data.stores)];
+    const products = [...new Set(data.products)];
+    const [existingStores, existingProducts] = await Promise.all([
+      this.prismaService.store.count({
+        // As encerradas pelo dono já não se guardam
+        where: { id: { in: stores }, deleted_at: null },
+      }),
+      this.prismaService.product.count({ where: { id: { in: products } } }),
+    ]);
+    if (
+      existingStores !== stores.length ||
+      existingProducts !== products.length
+    ) {
+      throw new BadRequestException('Um ou mais favoritos já não existem.');
+    }
+
+    await this.prismaService.$transaction(async (tx) => {
+      await tx.userFavorite.deleteMany({ where: { user_id: userId } });
+      const favorites = [
+        ...stores.map((target_id) => ({
+          user_id: userId,
+          target_type: FavoriteType.STORE,
+          target_id,
+        })),
+        ...products.map((target_id) => ({
+          user_id: userId,
+          target_type: FavoriteType.PRODUCT,
+          target_id,
+        })),
+      ];
+      if (favorites.length)
+        await tx.userFavorite.createMany({ data: favorites });
+    });
+    return { stores, products };
   }
 
   async uploadAvatar(id: string, file: Express.Multer.File) {

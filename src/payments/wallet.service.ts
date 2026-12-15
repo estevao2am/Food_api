@@ -14,7 +14,13 @@ import { OrderStatus, PaymentStatus } from '@prisma/client';
 import Stripe from 'stripe';
 
 import { errorBody } from '../common/http-error';
-import { isValidIban, isValidNif } from '../common/validators';
+import {
+  isForeignLocality,
+  isPersonalNif,
+  isSepaIban,
+  isValidIban,
+  isValidNif,
+} from '../common/validators';
 import { PrismaService } from '../prisma/prisma.service';
 import { StripeService } from '../stripe/stripe.service';
 import {
@@ -25,9 +31,11 @@ import {
   retrieveStoreAccount,
   termsAttestation,
 } from './connect-account';
+import { assertValidDocument } from './document-check';
 import { ActivateWalletDto, BankAccountDto } from './dto/connect';
 import { CreatePayoutDto, type PayoutMethod } from './dto/payout';
 import { platformFeePercent } from './platform-fee';
+import { WalletStatusService } from './wallet-status.service';
 
 const CURRENCY = 'eur';
 const MOVEMENTS_LIMIT = 50;
@@ -39,6 +47,29 @@ const PAYOUT_LOCK_TIMEOUT_MS = 30_000;
 const WITHDRAWN_STATUSES = new Set(['pending', 'in_transit', 'paid']);
 // Idade mínima para receber pagamentos (o Stripe recusa menores)
 const MIN_SELLER_AGE = 18;
+
+/**
+ * Os documentos que o vendedor envia, e onde ficam na conta do Stripe:
+ * - identity: o documento de identificação (Cartão de Cidadão ou passaporte);
+ * - address: o comprovativo de morada (o documento "secundário" da pessoa).
+ */
+export type SellerDocument = 'identity' | 'address';
+
+const DOCUMENT_SLOT = {
+  identity: 'primary_verification',
+  address: 'secondary_verification',
+} as const;
+
+const DOCUMENT_SIDES = {
+  identity: {
+    front: 'frente do documento',
+    back: 'parte de trás do documento',
+  },
+  address: {
+    front: 'primeira página do comprovativo',
+    back: 'segunda página do comprovativo',
+  },
+} as const;
 
 // Configuração da plataforma que falta no Dashboard do Stripe: repetir não
 // adianta, por isso o log diz o que corrigir
@@ -90,6 +121,7 @@ export class WalletService {
     private readonly prismaService: PrismaService,
     private readonly stripeService: StripeService,
     private readonly configService: ConfigService,
+    private readonly walletStatusService: WalletStatusService,
   ) {}
 
   private get stripe() {
@@ -113,14 +145,24 @@ export class WalletService {
         urgent: true,
         problem: null,
         managed_by_stripe: false,
+        documents_sent: { identity: false, address: false },
         platform_fee_percent: feePercent,
       };
     }
 
-    const account = await retrieveStoreAccount(
-      this.stripe,
-      store.stripe_account_id,
-    );
+    const [account, documentsSent] = await Promise.all([
+      retrieveStoreAccount(this.stripe, store.stripe_account_id),
+      this.walletStatusService.documentsSent(store.id),
+    ]);
+    // O vendedor abriu a carteira: o estado guardado fica igual ao do Stripe
+    // (se mudou e o webhook ainda não chegou, o aviso sai já)
+    await this.walletStatusService
+      .apply(store, account, 'seller', userId)
+      .catch((error: unknown) =>
+        this.logger.warn(
+          `Estado da carteira da loja ${store.id} por guardar: ${(error as Error).message}`,
+        ),
+      );
     return {
       connected: true,
       transfers_enabled: account.transfersEnabled,
@@ -134,6 +176,9 @@ export class WalletService {
       problem: account.problem,
       // Conta Express antiga: o IBAN não se muda na Coentros
       managed_by_stripe: account.managedByStripe,
+      // Os documentos pedem-se logo na ativação (mesmo antes de o Stripe os
+      // pedir), para os pagamentos não pararem quando ele os pedir
+      documents_sent: documentsSent,
       platform_fee_percent: feePercent,
     };
   }
@@ -178,6 +223,22 @@ export class WalletService {
         errorBody('invalid_nif', 'O NIF não é válido. Confirme os 9 dígitos.'),
       );
     }
+    if (!isPersonalNif(data.nif)) {
+      throw new BadRequestException(
+        errorBody(
+          'nif_not_personal',
+          'Use o seu NIF pessoal (começa por 1, 2, 3 ou 45): a carteira é em nome individual, não de uma empresa.',
+        ),
+      );
+    }
+    if (isForeignLocality(data.city)) {
+      throw new BadRequestException(
+        errorBody(
+          'address_outside_portugal',
+          'A carteira só pode ser ativada por quem vive em Portugal. Indique a sua morada de residência em Portugal.',
+        ),
+      );
+    }
     if (ageOn(data.date_of_birth, new Date()) < MIN_SELLER_AGE) {
       throw new BadRequestException(
         errorBody(
@@ -190,21 +251,37 @@ export class WalletService {
     const individual = individualIdentity(data, store.owner.email);
     const attestations = termsAttestation(consent);
 
-    await this.callStripe(store.id, async () => {
+    const accountId = await this.callStripe(store.id, async () => {
       const existing =
         store.stripe_account_id &&
         (await this.reusableAccount(store.id, store.stripe_account_id));
-      const accountId = existing
+      const id = existing
         ? await this.stripe.v2.core.accounts
             .update(existing, { identity: { individual, attestations } })
             .then((account) => account.id)
         : await this.createStoreAccount(store, { individual, attestations });
 
       await this.replaceBankAccount(
-        accountId,
+        id,
         data.iban,
         `${data.given_name} ${data.surname}`,
       );
+      return id;
+    });
+
+    // Fica registado de onde se aceitaram os termos (o mesmo que vai para o Stripe)
+    await this.walletStatusService.record({
+      storeId: store.id,
+      actor: 'seller',
+      actorId: userId,
+      action: 'wallet_activated',
+      details: {
+        stripe_account_id: accountId,
+        iban_last4: data.iban.replace(/\s/g, '').slice(-4),
+        terms_accepted: true,
+        user_agent: consent.userAgent ?? null,
+      },
+      ip: consent.ip || null,
     });
 
     return this.getAccount(userId);
@@ -240,6 +317,21 @@ export class WalletService {
     await this.callStripe(store.id, () =>
       this.replaceBankAccount(accountId, data.iban, holder),
     );
+    const last4 = data.iban.replace(/\s/g, '').slice(-4);
+    await this.walletStatusService.record({
+      storeId: store.id,
+      actor: 'seller',
+      actorId: userId,
+      action: 'bank_account_changed',
+      details: { iban_last4: last4 },
+    });
+    await this.walletStatusService.notifyBankAccountChanged({
+      to: store.owner.email,
+      recipientName: store.owner.first_name,
+      storeId: store.id,
+      storeName: store.name,
+      last4,
+    });
 
     const bank = await this.bankAccount(accountId);
     return {
@@ -252,11 +344,14 @@ export class WalletService {
   }
 
   /**
-   * Foto do documento de identificação (frente e, se tiver, verso), só quando
-   * o Stripe a pede para confirmar a identidade do vendedor.
+   * Documento do vendedor, só quando o Stripe o pede: o de identificação
+   * (frente e, se tiver, verso) ou o comprovativo de morada (uma ou duas
+   * páginas). Os ficheiros são verificados aqui (o Stripe ia recusar os maus)
+   * e vão direto para o Stripe: a Coentros não os guarda.
    */
-  async uploadIdentityDocument(
+  async uploadDocument(
     userId: string,
+    document: SellerDocument,
     front: Express.Multer.File,
     back?: Express.Multer.File,
   ) {
@@ -271,7 +366,13 @@ export class WalletService {
       );
     }
 
-    await this.callStripe(store.id, async () => {
+    const sides = DOCUMENT_SIDES[document];
+    const kinds = {
+      front: assertValidDocument(front, sides.front).kind,
+      back: back ? assertValidDocument(back, sides.back).kind : null,
+    };
+
+    const files = await this.callStripe(store.id, async () => {
       // Enviado em nome da conta da loja, que é de quem é o documento
       const upload = (file: Express.Multer.File) =>
         this.stripe.files.create(
@@ -294,7 +395,7 @@ export class WalletService {
         identity: {
           individual: {
             documents: {
-              primary_verification: {
+              [DOCUMENT_SLOT[document]]: {
                 type: 'front_back',
                 front_back: { front: frontFile.id, back: backFile?.id },
               },
@@ -302,8 +403,21 @@ export class WalletService {
           },
         },
       });
+      return { front: frontFile.id, back: backFile?.id ?? null };
     });
 
+    await this.walletStatusService.record({
+      storeId: store.id,
+      actor: 'seller',
+      actorId: userId,
+      action:
+        document === 'identity'
+          ? 'identity_document_sent'
+          : 'address_document_sent',
+      // Só as referências no Stripe e o tipo de ficheiro, nunca o documento
+      details: { files, kinds },
+    });
+    // getAccount guarda o novo estado (ex.: "em verificação")
     return this.getAccount(userId);
   }
 
@@ -370,7 +484,7 @@ export class WalletService {
   async createPayout(userId: string, data: CreatePayoutDto) {
     const { store, accountId } = await this.requirePayoutAccount(userId);
 
-    return this.prismaService.$transaction(
+    const withdrawal = await this.prismaService.$transaction(
       async (tx) => {
         // Um levantamento de cada vez por loja: dois pedidos em paralelo não
         // podem gastar o mesmo saldo
@@ -430,6 +544,20 @@ export class WalletService {
       },
       { timeout: PAYOUT_LOCK_TIMEOUT_MS },
     );
+
+    await this.walletStatusService.record({
+      storeId: store.id,
+      actor: 'seller',
+      actorId: userId,
+      action: 'payout_requested',
+      details: {
+        payout_id: withdrawal.id,
+        amount_cents: withdrawal.amount_cents,
+        method: withdrawal.method,
+        request_id: data.request_id,
+      },
+    });
+    return withdrawal;
   }
 
   // ============================================
@@ -849,6 +977,14 @@ export class WalletService {
         ),
       );
     }
+    if (!isSepaIban(iban)) {
+      throw new BadRequestException(
+        errorBody(
+          'iban_country_unsupported',
+          'O IBAN tem de ser de um banco europeu da zona SEPA (ex.: Portugal). Contas de bancos de fora da Europa não recebem os levantamentos.',
+        ),
+      );
+    }
   }
 
   /**
@@ -926,10 +1062,11 @@ export class WalletService {
         owner: { select: { email: true, first_name: true, last_name: true } },
       },
     });
-    if (!store) {
+    // Procurada pelo dono: tem sempre dono (o null é só das lojas encerradas)
+    if (!store || !store.owner) {
       throw new NotFoundException('Você ainda não possui uma loja');
     }
-    return store;
+    return { ...store, owner: store.owner };
   }
 
   private async findOwnedStore(userId: string) {

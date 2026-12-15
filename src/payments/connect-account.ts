@@ -1,3 +1,4 @@
+import type { WalletVerification } from '@prisma/client';
 import Stripe from 'stripe';
 
 import { ActivateWalletDto } from './dto/connect';
@@ -16,7 +17,13 @@ import { ActivateWalletDto } from './dto/connect';
 
 /** O que o vendedor ainda tem de dar, agrupado como a carteira o mostra. */
 export type WalletRequirement =
-  'personal_details' | 'bank_account' | 'identity_document' | 'terms' | 'other';
+  | 'personal_details'
+  | 'bank_account'
+  | 'identity_document'
+  // Comprovativo de morada (fatura da luz, água, gás ou do banco, com menos de 6 meses)
+  | 'address_document'
+  | 'terms'
+  | 'other';
 
 /** Consentimento dos termos: o Stripe guarda quando, de onde e em que browser. */
 export type TermsConsent = { ip: string; userAgent?: string };
@@ -29,6 +36,9 @@ export const acceptsOnlinePayments = (account: {
 
 // A descrição é o caminho do campo (ex.: "identity.individual.date_of_birth")
 const requirementOf = (description: string): WalletRequirement => {
+  // O comprovativo de morada é o documento "secundário" da pessoa
+  if (/secondary_verification|proof_of_address/.test(description))
+    return 'address_document';
   if (/documents|verification/.test(description)) return 'identity_document';
   if (
     /bank_account|external_account|outbound_destination|payout/.test(
@@ -65,6 +75,16 @@ export async function retrieveStoreAccount(stripe: Stripe, accountId: string) {
   const entries = (account.requirements?.entries ?? []).filter(
     (entry) => entry.awaiting_action_from === 'user',
   );
+  // Suspensa pelo Stripe sem nada que o vendedor possa enviar (ex.: fraude,
+  // termos): só o suporte resolve
+  const blocked = [balance?.stripe_transfers, balance?.payouts].some(
+    (capability) =>
+      (capability?.status === 'restricted' ||
+        capability?.status === 'rejected') &&
+      (capability.status_details ?? []).some(
+        (detail) => detail.resolution !== 'provide_info',
+      ),
+  );
 
   return {
     id: account.id,
@@ -86,7 +106,36 @@ export async function retrieveStoreAccount(stripe: Stripe, accountId: string) {
     problem: problemOf(
       entries.flatMap((entry) => entry.errors.map((error) => error.code)),
     ),
+    blocked,
+    closed: account.closed === true,
   };
+}
+
+export type StoreAccount = Awaited<ReturnType<typeof retrieveStoreAccount>>;
+
+/**
+ * O estado da carteira, a partir do que o Stripe diz da conta:
+ * - fechada ou suspensa sem solução do lado do vendedor: CLOSED / RESTRICTED;
+ * - o Stripe pede dados já (não só "a partir de um certo volume"): ACTION_REQUIRED;
+ * - recebe e levanta: VERIFIED (mesmo que algo venha a ser pedido mais tarde);
+ * - o resto: PENDING (o Stripe ainda está a verificar o que recebeu).
+ */
+export function walletStatus(
+  account: Pick<
+    StoreAccount,
+    | 'transfersEnabled'
+    | 'payoutsEnabled'
+    | 'missing'
+    | 'urgent'
+    | 'blocked'
+    | 'closed'
+  >,
+): WalletVerification {
+  if (account.closed) return 'CLOSED';
+  if (account.missing.length > 0 && account.urgent) return 'ACTION_REQUIRED';
+  if (account.blocked) return 'RESTRICTED';
+  if (acceptsOnlinePayments(account)) return 'VERIFIED';
+  return 'PENDING';
 }
 
 /** Os dados do vendedor no formato do Stripe (pessoa singular em Portugal). */

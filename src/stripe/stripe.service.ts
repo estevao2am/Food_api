@@ -20,6 +20,13 @@ export class StripeService {
       );
     }
 
+    // Eventos das contas das lojas (Accounts v2): outro destino, outro segredo
+    if (!process.env.STRIPE_CONNECT_WEBHOOK_SECRET?.startsWith('whsec_')) {
+      this.logger.warn(
+        'STRIPE_CONNECT_WEBHOOK_SECRET em falta ou inválida: o estado das carteiras só se atualiza quando o vendedor abre a carteira.',
+      );
+    }
+
     // Em live, o Stripe só aceita links de retorno em HTTPS (ativação das carteiras)
     if (
       secretKey.includes('_live_') &&
@@ -46,5 +53,23 @@ export class StripeService {
     }
 
     return this.stripe.webhooks.constructEvent(payload, signature, secret);
+  }
+
+  /**
+   * Eventos v2 ("thin") das contas das lojas: vêm de um destino de eventos
+   * próprio no Stripe (com o seu segredo) e só dizem o que mudou e em que
+   * conta; o estado atual vai-se buscar à conta.
+   */
+  parseEventNotification(
+    payload: Buffer,
+    signature: string,
+  ): Stripe.V2.Core.EventNotification {
+    const secret = process.env.STRIPE_CONNECT_WEBHOOK_SECRET;
+
+    if (!secret) {
+      throw new Error('STRIPE_CONNECT_WEBHOOK_SECRET não está configurada');
+    }
+
+    return this.stripe.parseEventNotification(payload, signature, secret);
   }
 }

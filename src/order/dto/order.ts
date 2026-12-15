@@ -9,8 +9,10 @@ import {
   IsOptional,
   IsString,
   IsUUID,
+  Matches,
   MaxLength,
   Min,
+  Max,
   ValidateIf,
 } from 'class-validator';
 import { DeliveryMode, OrderStatus, PaymentMethod } from '@prisma/client';
@@ -44,6 +46,11 @@ export class UpdateOrderStatusDto {
   @IsString()
   @MaxLength(300)
   reason?: string;
+
+  // Levantamento: o código que o cliente mostrou (para dar como levantado)
+  @IsOptional()
+  @Matches(/^\d{4}$/, { message: 'O código de levantamento tem 4 algarismos.' })
+  pickup_code?: string;
 }
 
 // =====================================================
@@ -55,6 +62,18 @@ export class CancelOrderDto {
   @IsString()
   @MaxLength(300)
   reason?: string;
+}
+
+export class ReviewOrderDto {
+  @IsInt()
+  @Min(1)
+  @Max(5)
+  rating!: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  review?: string;
 }
 
 // =====================================================

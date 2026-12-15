@@ -33,17 +33,23 @@ export class BankAccountDto {
   iban!: string;
 }
 
+// Nomes como no documento de identificação: letras (com acentos), espaços,
+// hífens e apóstrofos (ex.: "Maria-João", "D'Almeida")
+const PERSON_NAME = /^\p{L}[\p{L}\p{M}' .-]*$/u;
+
 // O que o Stripe pede a um vendedor particular em Portugal. O vendedor só vê
 // este formulário da Coentros: a conta no Stripe é da plataforma.
 export class ActivateWalletDto extends BankAccountDto {
   @Transform(trim)
   @IsString()
   @Length(1, 60)
+  @Matches(PERSON_NAME, { message: 'O nome só pode ter letras.' })
   given_name!: string;
 
   @Transform(trim)
   @IsString()
   @Length(1, 60)
+  @Matches(PERSON_NAME, { message: 'O apelido só pode ter letras.' })
   surname!: string;
 
   // AAAA-MM-DD
@@ -75,6 +81,13 @@ export class ActivateWalletDto extends BankAccountDto {
   @IsString()
   @Length(2, 60)
   city!: string;
+
+  // A conta da loja é portuguesa: o Stripe só a verifica (e só paga) a quem
+  // vive em Portugal, com a morada de residência
+  @Equals(true, {
+    message: 'A carteira só pode ser ativada por quem vive em Portugal.',
+  })
+  resides_in_portugal!: boolean;
 
   // A aceitação fica registada no Stripe com a data, o IP e o browser
   @Equals(true, {

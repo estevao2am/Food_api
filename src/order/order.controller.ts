@@ -20,6 +20,7 @@ import {
   CancelOrderDto,
   CheckoutDto,
   ListOrdersQueryDto,
+  ReviewOrderDto,
   UpdateOrderStatusDto,
 } from './dto/order';
 
@@ -153,5 +154,14 @@ export class OrderController {
     @Param('id', ParseUUIDPipe) id: string,
   ) {
     return this.orderService.confirmReceived(user.sub, id);
+  }
+
+  @Post(':id/review')
+  async reviewOrder(
+    @CurrentUser() user: { sub: string },
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() data: ReviewOrderDto,
+  ) {
+    return this.orderService.reviewCompletedOrder(user.sub, id, data);
   }
 }

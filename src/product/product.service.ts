@@ -16,6 +16,33 @@ import {
   UpdateProductDto,
 } from './dto/product';
 import { v2 as cloudinary } from 'cloudinary';
+import { errorBody } from '../common/http-error';
+import { lisbonParts, storeStatus, weekdayOf } from '../store/opening-hours';
+import {
+  MAX_DAILY_DISHES_HOME,
+  isRestaurantCategory,
+} from '../store/restaurant';
+import { availabilityOf } from '../store/store.service';
+import { endOfLisbonDay, normalizeDays } from './dish';
+import {
+  runningPromotionWhere,
+  runningPromotions,
+  withPromotion,
+} from '../promotion/promotion-price';
+
+/** No máximo, as lojas que vendem uma categoria (ex.: as que têm bebidas). */
+const MAX_CATEGORY_STORES = 200;
+
+/**
+ * A categoria e as promoções a decorrer: a resposta passa depois por
+ * `withPromotion`, que deixa só `promotion` (a que vale agora, ou null).
+ */
+const productInclude = (now: Date) =>
+  ({
+    category: { select: { name: true } },
+    promotions: runningPromotions(now),
+  }) satisfies Prisma.ProductInclude;
+
 @Injectable()
 export class ProductService {
   private readonly logger = new Logger(ProductService.name);
@@ -60,48 +87,143 @@ export class ProductService {
       throw new BadRequestException('Categoria não encontrada');
     }
 
+    if (data.menu_section_id) {
+      await this.assertMenuSection(store.id, data.menu_section_id);
+    }
+
     const imageUrl = file ? await this.uploadImage(file) : data.image_url;
 
     // Cria o produto
-    return this.prismaService.product.create({
+    const product = await this.prismaService.product.create({
       data: {
         name: data.name,
         description: data.description,
         price: data.price,
         stock: data.stock ?? 0,
         image_url: imageUrl ?? null,
-
-        store: {
-          connect: {
-            id: store.id,
-          },
-        },
-
-        category: {
-          connect: {
-            id: category.id,
-          },
-        },
+        // Os pratos de um restaurante, por omissão, não contam unidades
+        track_stock: data.track_stock ?? !isRestaurantCategory(store.category),
+        menu_section_id: data.menu_section_id ?? null,
+        allergens: data.allergens ?? [],
+        dietary: data.dietary ?? [],
+        serves: data.serves ?? null,
+        available_days: normalizeDays(data.available_days ?? []),
+        is_specialty: data.is_specialty ?? false,
+        store_id: store.id,
+        category_id: category.id,
       },
-      include: { category: { select: { name: true } } },
+      include: productInclude(new Date()),
     });
+    return withPromotion(product);
+  }
+
+  /**
+   * "Esgotado hoje" (até ao fim do dia, em Lisboa) ou de volta à venda. Para
+   * os pratos que não contam unidades; nos outros, também tira-os de venda.
+   */
+  async setAvailability(id: string, userId: string, soldOut: boolean) {
+    await this.findOwnProduct(id, userId);
+    const product = await this.prismaService.product.update({
+      where: { id },
+      data: { sold_out_until: soldOut ? endOfLisbonDay() : null },
+      include: productInclude(new Date()),
+    });
+    return withPromotion(product);
+  }
+
+  /** A secção tem de ser da ementa da mesma loja. */
+  private async assertMenuSection(storeId: string, sectionId: string) {
+    const section = await this.prismaService.menuSection.findFirst({
+      where: { id: sectionId, store_id: storeId },
+      select: { id: true },
+    });
+    if (!section) {
+      throw new BadRequestException(
+        errorBody(
+          'menu_section_not_found',
+          'Essa secção não existe na ementa da loja.',
+        ),
+      );
+    }
   }
 
   async findAllProducts(query: ListProductsQueryDto) {
     return this.listProducts({ is_active: true }, query);
   }
 
+  /**
+   * Marketing: os pratos do dia que se servem hoje (em Lisboa) nos
+   * restaurantes que os promovem no início da app. À venda (sem "esgotado
+   * hoje" e com unidades, se as contam); os dos restaurantes abertos
+   * primeiro. Cada um com a loja (nome, logótipo, cozinha, a frase do
+   * destaque e se está aberta agora).
+   */
+  async findDailyDishes(now: Date = new Date()) {
+    const weekday = weekdayOf(lisbonParts(now).day);
+    const dishes = await this.prismaService.product.findMany({
+      where: {
+        is_active: true,
+        available_days: { has: weekday },
+        store: { promote_daily_dish: true },
+        AND: [
+          { OR: [{ sold_out_until: null }, { sold_out_until: { lte: now } }] },
+          { OR: [{ track_stock: false }, { stock: { gt: 0 } }] },
+        ],
+      },
+      include: {
+        ...productInclude(now),
+        store: {
+          select: {
+            id: true,
+            name: true,
+            profile_image: true,
+            cuisine: true,
+            daily_dish_tagline: true,
+            opening_hours: true,
+            closures: true,
+            paused_until: true,
+            temporarily_closed: true,
+          },
+        },
+      },
+      orderBy: [{ updated_at: 'desc' }, { id: 'desc' }],
+      take: MAX_DAILY_DISHES_HOME,
+    });
+
+    return dishes
+      .map(({ store, ...dish }) => {
+        const {
+          opening_hours,
+          closures,
+          paused_until,
+          temporarily_closed,
+          ...shown
+        } = store;
+        const is_open = storeStatus(
+          availabilityOf({
+            opening_hours,
+            closures,
+            paused_until,
+            temporarily_closed,
+          }),
+          now,
+        ).open;
+        return { ...withPromotion(dish), store: { ...shown, is_open } };
+      })
+      .sort((a, b) => Number(b.store.is_open) - Number(a.store.is_open));
+  }
+
   async findProductById(id: string) {
     const product = await this.prismaService.product.findUnique({
       where: { id },
-      include: { category: { select: { name: true } } },
+      include: productInclude(new Date()),
     });
 
     if (!product || !product.is_active) {
       throw new NotFoundException('Product not found');
     }
 
-    return product;
+    return withPromotion(product);
   }
 
   async updateProduct(
@@ -110,7 +232,11 @@ export class ProductService {
     data: UpdateProductDto,
     file?: Express.Multer.File,
   ) {
-    await this.findOwnProduct(id, userId);
+    const product = await this.findOwnProduct(id, userId);
+
+    if (data.menu_section_id) {
+      await this.assertMenuSection(product.store_id, data.menu_section_id);
+    }
 
     if (data.category_id) {
       const category = await this.prismaService.category.findUnique({
@@ -123,11 +249,18 @@ export class ProductService {
     }
 
     const imageUrl = file ? await this.uploadImage(file) : data.image_url;
-    return await this.prismaService.product.update({
+    const updated = await this.prismaService.product.update({
       where: { id },
-      data: { ...data, image_url: imageUrl },
-      include: { category: { select: { name: true } } },
+      data: {
+        ...data,
+        ...(data.available_days && {
+          available_days: normalizeDays(data.available_days),
+        }),
+        image_url: imageUrl,
+      },
+      include: productInclude(new Date()),
     });
+    return withPromotion(updated);
   }
 
   /**
@@ -174,7 +307,9 @@ export class ProductService {
 
   /**
    * Uma página de produtos: os mais recentes primeiro, ou pelo preço. Pode
-   * filtrar pela pesquisa e pela categoria e país da loja.
+   * filtrar pela pesquisa, pela categoria do produto, pela categoria e país
+   * da loja e pelos que estão em promoção. Com a categoria do produto, diz
+   * também que lojas os vendem. Cada um traz `promotion` (ou null).
    */
   private async listProducts(
     where: Prisma.ProductWhereInput,
@@ -184,9 +319,12 @@ export class ProductService {
       q,
       sort = 'recent',
       store_category: storeCategories,
+      category: categories,
       country: countries,
+      on_sale: onSale,
     }: ListProductsQueryDto,
   ) {
+    const now = new Date();
     const search = q?.trim();
     // Uma das formas gravadas, sem distinguir maiúsculas
     const oneOf = (values: string[]) =>
@@ -210,12 +348,26 @@ export class ProductService {
         },
       });
     }
+    if (categories?.length) {
+      // As bebidas de qualquer loja, e tudo o que vende uma loja de bebidas
+      conditions.push({
+        OR: [
+          { category: { OR: oneOf(categories).map((name) => ({ name })) } },
+          {
+            store: { OR: oneOf(categories).map((category) => ({ category })) },
+          },
+        ],
+      });
+    }
     if (countries?.length) {
       conditions.push({
         store: {
           OR: oneOf(countries).map((origin_country) => ({ origin_country })),
         },
       });
+    }
+    if (onSale) {
+      conditions.push({ promotions: { some: runningPromotionWhere(now) } });
     }
     const filter: Prisma.ProductWhereInput =
       conditions.length === 1 ? where : { AND: conditions };
@@ -229,20 +381,29 @@ export class ProductService {
           ? [{ price: 'desc' }, { created_at: 'desc' }, { id: 'desc' }]
           : [{ created_at: 'desc' }, { id: 'desc' }];
 
-    const [products, total] = await Promise.all([
+    const [products, total, sellers] = await Promise.all([
       this.prismaService.product.findMany({
         where: filter,
-        include: { category: { select: { name: true } } },
+        include: productInclude(now),
         skip: (page - 1) * limit,
         take: limit,
         orderBy,
       }),
       this.prismaService.product.count({ where: filter }),
+      categories?.length
+        ? this.prismaService.product.findMany({
+            where: filter,
+            distinct: ['store_id'],
+            select: { store_id: true },
+            take: MAX_CATEGORY_STORES,
+          })
+        : undefined,
     ]);
     const totalPages = Math.ceil(total / limit);
 
     return {
-      data: products,
+      data: products.map(withPromotion),
+      ...(sellers && { store_ids: sellers.map((p) => p.store_id) }),
       pagination: {
         page,
         limit,
