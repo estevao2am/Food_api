@@ -9,7 +9,11 @@ export default defineConfig({
     path: 'prisma/migrations',
     seed: 'ts-node --transpile-only prisma/seed.ts',
   },
+  // A CLI (migrate, db, studio) usa DIRECT_URL quando existe: no Supabase, as
+  // migrations não podem passar pelo pooler em modo transação (porta 6543),
+  // que é o que a API usa em DATABASE_URL. Sem DIRECT_URL (Docker local), usa
+  // DATABASE_URL.
   datasource: {
-    url: process.env['DATABASE_URL'],
+    url: process.env['DIRECT_URL'] ?? process.env['DATABASE_URL'],
   },
 });

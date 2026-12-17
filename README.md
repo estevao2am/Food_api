@@ -95,6 +95,7 @@ Pickup:    AWAITING_PAYMENT -> PENDING -> PREPARING -> READY -> COMPLETED
 `AT_STORE` payment (pickup only) skips `AWAITING_PAYMENT`. Stock is reserved at checkout and goes back when an order is cancelled.
 
 Cart
+
 - `GET /order/cart` - Get (or create) the cart. Prices follow the products until checkout
 - `DELETE /order/cart` - Empty the cart
 - `POST /order/cart/item` - `{ product_id, quantity }` adds to what is already there
@@ -104,12 +105,14 @@ Cart
 - `POST /order/checkout` - `{ store_id, delivery_mode: SHIPPING|PICKUP, payment_method: ONLINE|AT_STORE, delivery_address? (shipping), delivery_latitude?, delivery_longitude?, delivery_instructions?, pickup_at? (pickup), expected_total? }`. Fails with `out_of_stock` (409) or, when `expected_total` no longer matches, `price_changed` (409). When the store isn't taking orders now (see Opening hours), `store_closed` (409) with `reason` (`hours | paused | closure | temporarily_closed`) and `opens_at` (ISO or `null`); a `pickup_at` in the past or outside the store's hours gives `pickup_time_unavailable` (400). Shipping fee is added by the API and is never accepted from the client.
 
 Customer
+
 - `GET /order?status=&page=` - My orders
 - `GET /order/:id` - Visible to the buyer and to the store once the order reached it
 - `POST /order/:id/cancel` - `{ reason? }` while `AWAITING_PAYMENT` or `PENDING`
 - `POST /order/:id/confirm` - `DELIVERED -> COMPLETED`. Done automatically after `ORDER_AUTO_COMPLETE_DAYS`
 
 Store owner
+
 - `GET /order/store?status=&page=` - Orders received by my store (unpaid ones are hidden)
 - `PATCH /order/:id/status` - `{ status, reason? }`. Accept (`PREPARING`), `READY`/`SHIPPED`, `DELIVERED`, `COMPLETED` (pickup collected) or `CANCELLED` until it ships
 
@@ -126,11 +129,13 @@ Seller payouts use Stripe Connect Express. The platform retains the configured 5
 - `POST /payments/webhook` - Called by Stripe (checks the `stripe-signature` header). Subscribe to `payment_intent.succeeded`, `payment_intent.canceled`, `charge.refunded` and `refund.failed`
 
 When the payment succeeds, the webhook moves the order to `PENDING` (the store sees it). Once a minute the API also:
+
 - cancels open PaymentIntents of orders that are no longer payable (expired or cancelled), so they can't be paid anymore;
 - refunds paid orders that were cancelled (`refund_status: PENDING` → `COMPLETED`);
 - refunds payments that arrive for an order that no longer expected them (paid after it expired).
 
 Seller wallet (Coentros wallet; Stripe stays behind the scenes, see `WalletService`)
+
 - `GET /payments/connect/account` - Activation status: `{ connected, transfers_enabled, payouts_enabled, requirements_due, platform_fee_percent }`; `requirements_due: 0` on a wallet that isn't active yet means Stripe is still verifying
 - `POST /payments/connect/account-link` - Create or resume the Stripe-hosted verification of the store and its bank account; redirect the seller to the returned `url`. Stripe errors return `502 wallet_activation_failed` (the Stripe message is in the API log)
 - `POST /payments/connect/bank-account-link` - Stripe-hosted page to change the payout bank account (Express accounts can't change it through the API)
@@ -138,6 +143,7 @@ Seller wallet (Coentros wallet; Stripe stays behind the scenes, see `WalletServi
 - `POST /payments/connect/payout` - `{ amount_cents, request_id, method? }`; withdraws to the bank account. `method: "standard"` (default, free, 1–2 business days) uses `available_cents`; `method: "instant"` (arrives in minutes, minimum €0.40) uses `instant_available_cents`. Repeating a `request_id` returns the same withdrawal. Above the balance → `409 insufficient_available_balance`; instant to a bank account that doesn't support it → `409 instant_unavailable`; below €0.40 → `409 instant_minimum`; refused by Stripe → `409 payout_failed`
 
 Balances:
+
 - `pending_cents`: net of paid online sales whose order is still in progress;
 - available: net of completed orders (the customer confirmed, or `ORDER_AUTO_COMPLETE_DAYS` passed) minus everything withdrawn, but never more than Stripe has actually released;
 - `clearing_cents`: completed sales that Stripe hasn't released yet (7 days after payment for Portuguese accounts); `clearing_available_on` is the first release date;
