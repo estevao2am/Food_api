@@ -5,6 +5,7 @@ import { JwtModule, JwtModuleOptions } from '@nestjs/jwt';
 import { UsersController } from './users.controller';
 import { UsersService } from './users.service';
 import { AuthTokensService } from './auth-tokens.service';
+import { GoogleAuthService } from './google-auth.service';
 import { MailModule } from 'src/config/mail/mail.module';
 import { VerificationModule } from '../verification/verification.module';
 
@@ -42,6 +43,6 @@ export function requireStrongSecret(secret: string | undefined): string {
     }),
   ],
   controllers: [UsersController],
-  providers: [UsersService, AuthTokensService],
+  providers: [UsersService, AuthTokensService, GoogleAuthService],
 })
 export class UsersModule {}

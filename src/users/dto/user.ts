@@ -7,6 +7,7 @@ import {
   IsNotEmpty,
   IsOptional,
   IsString,
+  IsUrl,
   IsUUID,
   Matches,
   MaxLength,
@@ -73,6 +74,27 @@ export class RefreshTokenDto {
   @IsNotEmpty()
   @IsString()
   refresh_token!: string;
+}
+
+/** Login com Google: o que a web recebeu da Google e o que usou para o pedir. */
+export class GoogleLoginDto {
+  /** Código de uso único que a Google deu à web (dura poucos minutos). */
+  @IsNotEmpty()
+  @IsString()
+  @MaxLength(2048)
+  code!: string;
+
+  /** Segredo do PKCE, criado pela web antes de ir à Google (RFC 7636: 43–128 caracteres). */
+  @Matches(/^[A-Za-z0-9\-._~]{43,128}$/)
+  code_verifier!: string;
+
+  /** O mesmo endereço de volta usado no pedido à Google (a Google confere). */
+  @IsUrl({
+    require_tld: false,
+    protocols: ['http', 'https'],
+    require_protocol: true,
+  })
+  redirect_uri!: string;
 }
 
 export class ForgotPasswordDto {

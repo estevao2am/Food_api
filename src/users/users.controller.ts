@@ -17,6 +17,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import {
   CreateUserDto,
   ForgotPasswordDto,
+  GoogleLoginDto,
   LoginUserDto,
   RefreshTokenDto,
   ResetPasswordDto,
@@ -47,6 +48,16 @@ export class UsersController {
   @Post('/login')
   async loginUser(@Body() body: LoginUserDto) {
     return await this.usersServices.loginUser(body);
+  }
+
+  /**
+   * Entra (ou cria conta) com Google: recebe o código que a Google deu à web,
+   * troca-o na Google e devolve os mesmos tokens do login, mais `created`.
+   */
+  @Post('/google')
+  @HttpCode(200)
+  async loginWithGoogle(@Body() body: GoogleLoginDto) {
+    return await this.usersServices.loginWithGoogle(body);
   }
 
   /**

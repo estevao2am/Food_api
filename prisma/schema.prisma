@@ -19,6 +19,12 @@ model User {
   password   String
   avatar_url String?
 
+  // Quando se provou que o e-mail é desta pessoa: entrou com Google (que o
+  // confirma) ou mudou a senha com o código enviado por e-mail. O registo com
+  // senha não o prova, e mudar de e-mail apaga-o. Ver
+  // UsersService.loginWithGoogle.
+  email_verified_at DateTime?
+
   store          Store?
   // Começou a criar uma loja ou restaurante e ainda não acabou
   store_draft    StoreDraft?

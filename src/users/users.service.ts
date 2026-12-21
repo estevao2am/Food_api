@@ -12,6 +12,7 @@ import {
   ForgotPasswordDto,
   AddressDto,
   FavoriteIdsDto,
+  GoogleLoginDto,
   LoginUserDto,
   ResetPasswordDto,
   UpdateUserDto,
@@ -24,12 +25,18 @@ import { PrismaService } from '../prisma/prisma.service';
 import * as bcrypt from 'bcrypt';
 import { FavoriteType, Prisma, VerificationPurpose } from '@prisma/client';
 import { MailService } from '../config/mail/MailService';
+import { randomBytes } from 'node:crypto';
 import { Readable } from 'stream';
 import cloudinary from '../config/cloudinary ';
 import { AuthTokensService } from './auth-tokens.service';
+import { GoogleAuthService } from './google-auth.service';
 import { VerificationService } from '../verification/verification.service';
 import { errorBody } from '../common/http-error';
 import { normalizeEmail } from '../common/validators';
+
+/** Hash de uma senha aleatória que ninguém sabe: a conta entra pela Google. */
+const unusablePasswordHash = () =>
+  bcrypt.hash(randomBytes(32).toString('base64url'), 10);
 
 @Injectable()
 export class UsersService {
@@ -40,6 +47,7 @@ export class UsersService {
     private readonly authTokens: AuthTokensService,
     private readonly verification: VerificationService,
     private readonly mailService: MailService,
+    private readonly googleAuth: GoogleAuthService,
   ) {}
 
   async createUser(data: CreateUserDto) {
@@ -105,6 +113,104 @@ export class UsersService {
     };
   }
 
+  /**
+   * Entra com Google. A conta é a do e-mail que a Google confirmou: se já
+   * existe (criada com e-mail e senha, ou antes com Google), entra nessa; se
+   * não, cria-a com o nome e a foto da Google. `created` diz à app se deve
+   * seguir para o onboarding, como depois de criar conta.
+   *
+   * Se a conta foi criada com senha e o e-mail nunca foi confirmado, a senha
+   * antiga e as sessões abertas deixam de servir (ver claimUnverifiedAccount).
+   */
+  async loginWithGoogle(data: GoogleLoginDto) {
+    const profile = await this.googleAuth.profileFromCode(data);
+    const email = normalizeEmail(profile.email);
+    // Sem a senha: nem é precisa aqui, nem pode sair na resposta
+    const findByEmail = () =>
+      this.prismaService.user.findFirst({
+        where: { email: { equals: email, mode: 'insensitive' } },
+        omit: { password: true },
+      });
+
+    let user = await findByEmail();
+    let created = false;
+
+    if (!user) {
+      try {
+        user = await this.prismaService.user.create({
+          data: {
+            email,
+            first_name: profile.first_name,
+            last_name: profile.last_name,
+            avatar_url: profile.avatar_url,
+            email_verified_at: new Date(),
+            // Sem senha que alguém saiba: entra-se pela Google. Para ter
+            // também senha, usa-se o "Esqueceu-se da senha?".
+            password: await unusablePasswordHash(),
+          },
+          omit: { password: true },
+        });
+        created = true;
+      } catch (error) {
+        // Dois pedidos ao mesmo tempo para o mesmo e-mail: o outro criou primeiro
+        const duplicate =
+          error instanceof Prisma.PrismaClientKnownRequestError &&
+          error.code === 'P2002';
+        user = duplicate ? await findByEmail() : null;
+        if (!user) throw error;
+      }
+    }
+
+    if (!user.email_verified_at) {
+      user = await this.claimUnverifiedAccount(user.id);
+    }
+
+    if (created) {
+      try {
+        await this.mailService.sendWelcomeEmail(user.email, user.first_name);
+      } catch (error) {
+        // A conta já existe: um e-mail que falha não impede de entrar
+        this.logger.error(
+          'Não foi possível enviar o e-mail de boas-vindas',
+          error instanceof Error ? error.message : error,
+        );
+      }
+    }
+
+    const tokens = await this.authTokens.issue(user.id);
+
+    return { ...tokens, user, created };
+  }
+
+  /**
+   * Quem registou esta conta com senha nunca provou que o e-mail era seu, e a
+   * Google acabou de provar que é de quem está a entrar. Pode ter sido outra
+   * pessoa a registá-la antes do dono do e-mail, para depois entrar com a
+   * senha que escolheu. Por isso essa senha e as sessões abertas deixam de
+   * servir: o dono entra pela Google, ou define senha nova com "Esqueceu-se
+   * da senha?". Tudo numa transação: se falhar a meio, a conta continua por
+   * confirmar e a próxima tentativa volta a fazer tudo.
+   */
+  private async claimUnverifiedAccount(userId: string) {
+    const password = await unusablePasswordHash();
+    const [user] = await this.prismaService.$transaction([
+      this.prismaService.user.update({
+        where: { id: userId },
+        data: { email_verified_at: new Date(), password },
+        omit: { password: true },
+      }),
+      // O mesmo que AuthTokensService.revokeAll, mas na mesma transação
+      this.prismaService.refreshToken.updateMany({
+        where: { userId, isRevoked: false },
+        data: { isRevoked: true },
+      }),
+    ]);
+    this.logger.log(
+      `Conta ${userId} confirmada pela Google: a senha antiga e as sessões abertas deixaram de servir`,
+    );
+    return user;
+  }
+
   async refreshSession(refreshToken: string) {
     return this.authTokens.rotate(refreshToken);
   }
@@ -166,7 +272,11 @@ export class UsersService {
 
     await this.prismaService.user.update({
       where: { id: user.id },
-      data: { password: await bcrypt.hash(password, 10) },
+      data: {
+        password: await bcrypt.hash(password, 10),
+        // O código chegou à caixa de correio: o e-mail é desta pessoa
+        email_verified_at: new Date(),
+      },
     });
 
     // Quem tinha a password antiga deixa de ter sessão ativa
@@ -216,9 +326,13 @@ export class UsersService {
       throw new NotFoundException('User not found');
     }
 
+    // Um e-mail novo ainda não foi provado (ver loginWithGoogle)
+    const emailChanged =
+      normalizeEmail(data.email) !== normalizeEmail(findUser.email);
+
     return this.prismaService.user.update({
       where: { id },
-      data,
+      data: emailChanged ? { ...data, email_verified_at: null } : data,
       omit: { password: true },
     });
   }
