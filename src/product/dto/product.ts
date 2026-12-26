@@ -3,6 +3,7 @@ import {
   ArrayMaxSize,
   IsArray,
   IsBoolean,
+  IsEnum,
   IsIn,
   IsInt,
   IsNotEmpty,
@@ -14,6 +15,8 @@ import {
   Min,
   ValidateIf,
 } from 'class-validator';
+
+import { PackageSize } from '@prisma/client';
 
 import { WEEKDAYS } from '../../store/opening-hours';
 import { ALLERGENS, DIETARY, MAX_SERVES } from '../dish';
@@ -194,6 +197,11 @@ export class CreateProductDto extends DishFieldsDto {
 
   @IsUUID()
   category_id!: string;
+
+  // Envio: a caixa onde cabe uma unidade (por omissão, pequena; ver order/shipping.ts)
+  @IsOptional()
+  @IsEnum(PackageSize)
+  package_size?: PackageSize;
 }
 
 export class UpdateProductDto extends DishFieldsDto {
@@ -220,6 +228,12 @@ export class UpdateProductDto extends DishFieldsDto {
   @IsInt()
   @Min(0)
   stock?: number;
+
+  // Envio: a caixa onde cabe uma unidade. Muda os portes dos carrinhos, não
+  // os dos pedidos já feitos
+  @IsOptional()
+  @IsEnum(PackageSize)
+  package_size?: PackageSize;
 
   @IsOptional()
   @IsString()

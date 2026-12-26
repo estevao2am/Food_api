@@ -241,13 +241,14 @@ export class OrderService implements OnModuleInit, OnModuleDestroy {
           data.status === OrderStatus.COMPLETED &&
           order.payment_method === PaymentMethod.AT_STORE &&
           !order.paid_at;
+        // Enviado: o nº de seguimento do comprovativo, para o cliente acompanhar
+        const tracking =
+          data.status === OrderStatus.SHIPPED && data.tracking_number;
 
-        await this.transition(
-          tx,
-          order,
-          data.status,
-          paidAtCounter ? { paid_at: new Date() } : {},
-        );
+        await this.transition(tx, order, data.status, {
+          ...(paidAtCounter ? { paid_at: new Date() } : {}),
+          ...(tracking ? { tracking_number: tracking } : {}),
+        });
       }
 
       return tx.order.findUniqueOrThrow({

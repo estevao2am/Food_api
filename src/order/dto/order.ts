@@ -1,6 +1,7 @@
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   IsEnum,
+  IsIn,
   IsInt,
   IsDateString,
   IsLatitude,
@@ -16,6 +17,10 @@ import {
   ValidateIf,
 } from 'class-validator';
 import { DeliveryMode, OrderStatus, PaymentMethod } from '@prisma/client';
+
+import { CARRIER_IDS, type CarrierId } from '../../store/shipping';
+
+const POSTAL_CODE = /^\d{4}-\d{3}$/;
 
 // =====================================================
 // LIST ORDERS (cliente e loja)
@@ -51,6 +56,33 @@ export class UpdateOrderStatusDto {
   @IsOptional()
   @Matches(/^\d{4}$/, { message: 'O código de levantamento tem 4 algarismos.' })
   pickup_code?: string;
+
+  // Envio: o nº de seguimento do comprovativo da transportadora, ao marcar
+  // como enviado (espaços e hífenes são tirados; letras ficam maiúsculas)
+  @IsOptional()
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'string'
+      ? value.replace(/[\s-]/g, '').toUpperCase()
+      : value,
+  )
+  @Matches(/^[A-Z0-9]{8,39}$/, {
+    message: 'O número de seguimento tem de 8 a 39 letras e números.',
+  })
+  tracking_number?: string;
+}
+
+// =====================================================
+// PORTES (cotação para o checkout)
+// =====================================================
+
+export class ShippingQuoteQueryDto {
+  @IsUUID()
+  store_id!: string;
+
+  @Matches(POSTAL_CODE, {
+    message: 'O código postal tem o formato 1000-001.',
+  })
+  postal_code!: string;
 }
 
 // =====================================================
@@ -102,6 +134,25 @@ export class CheckoutDto {
   @IsNotEmpty()
   @MaxLength(200)
   delivery_address?: string;
+
+  // Só no envio: decide a rota e os portes. Sem ele, procura-se na morada
+  @IsOptional()
+  @Matches(POSTAL_CODE, {
+    message: 'O código postal tem o formato 1000-001.',
+  })
+  delivery_postal_code?: string;
+
+  // Só no envio: a transportadora escolhida (por omissão, a predefinida)
+  @IsOptional()
+  @IsIn(CARRIER_IDS)
+  shipping_carrier?: CarrierId;
+
+  // Os portes (em cêntimos) que o cliente viu. Se mudaram entretanto, o
+  // checkout falha com "shipping_changed" em vez de cobrar outro valor.
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  expected_delivery_fee?: number;
 
   // Coordenadas da morada (a app do cliente obtém-nas do GPS ou do mapa)
   @IsOptional()

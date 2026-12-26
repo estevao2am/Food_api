@@ -30,6 +30,7 @@ import { Readable } from 'stream';
 import cloudinary from '../config/cloudinary ';
 import { AuthTokensService } from './auth-tokens.service';
 import { GoogleAuthService } from './google-auth.service';
+import { GoogleLinkService } from './google-link.service';
 import { VerificationService } from '../verification/verification.service';
 import { errorBody } from '../common/http-error';
 import { normalizeEmail } from '../common/validators';
@@ -48,6 +49,7 @@ export class UsersService {
     private readonly verification: VerificationService,
     private readonly mailService: MailService,
     private readonly googleAuth: GoogleAuthService,
+    private readonly googleLink: GoogleLinkService,
   ) {}
 
   async createUser(data: CreateUserDto) {
@@ -103,9 +105,18 @@ export class UsersService {
       );
     }
 
-    const tokens = await this.authTokens.issue(user.id);
-
     const { password, ...userWithoutPassword } = user;
+
+    // Veio do "Continuar com Google" (ver loginWithGoogle): com a senha certa,
+    // a conta fica ligada à Google
+    if (data.google_link_token && !user.email_verified_at) {
+      userWithoutPassword.email_verified_at = await this.linkGoogle(
+        user,
+        data.google_link_token,
+      );
+    }
+
+    const tokens = await this.authTokens.issue(user.id);
 
     return {
       ...tokens,
@@ -114,13 +125,38 @@ export class UsersService {
   }
 
   /**
-   * Entra com Google. A conta é a do e-mail que a Google confirmou: se já
-   * existe (criada com e-mail e senha, ou antes com Google), entra nessa; se
-   * não, cria-a com o nome e a foto da Google. `created` diz à app se deve
-   * seguir para o onboarding, como depois de criar conta.
-   *
-   * Se a conta foi criada com senha e o e-mail nunca foi confirmado, a senha
-   * antiga e as sessões abertas deixam de servir (ver claimUnverifiedAccount).
+   * Liga a conta à Google se a prova é desta conta e deste e-mail (o e-mail
+   * pode ter mudado entretanto). Só confirma o e-mail: a senha fica como está.
+   * Devolve a data da confirmação, ou null se a prova não serve.
+   */
+  private async linkGoogle(
+    user: { id: string; email: string },
+    token: string,
+  ): Promise<Date | null> {
+    const link = await this.googleLink.read(token);
+    if (link?.userId !== user.id || link.email !== normalizeEmail(user.email)) {
+      return null;
+    }
+    const { email_verified_at } = await this.prismaService.user.update({
+      where: { id: user.id },
+      data: { email_verified_at: new Date() },
+      select: { email_verified_at: true },
+    });
+    this.logger.log(`Conta ${user.id} ligada à Google (com a senha)`);
+    return email_verified_at;
+  }
+
+  /**
+   * Entra com Google. A conta é a do e-mail que a Google confirmou:
+   *  - não existe: cria-a com o nome e a foto da Google (`created` diz à app
+   *    para seguir para o onboarding, como depois de criar conta);
+   *  - existe e o e-mail já está confirmado (criada com Google, ligada antes,
+   *    ou com a senha recuperada por e-mail): entra nessa;
+   *  - existe, criada com senha, e nunca confirmada: não entra nem lhe mexe
+   *    (a senha continua a servir). Responde 409 `google_link_required` com
+   *    uma prova da Google: a pessoa entra uma vez com a senha e manda-a junto
+   *    (ver loginUser e GoogleLinkService), e a conta fica ligada. Quem não
+   *    sabe a senha recupera-a com "Esqueceu-se da senha?".
    */
   async loginWithGoogle(data: GoogleLoginDto) {
     const profile = await this.googleAuth.profileFromCode(data);
@@ -162,7 +198,14 @@ export class UsersService {
     }
 
     if (!user.email_verified_at) {
-      user = await this.claimUnverifiedAccount(user.id);
+      throw new ConflictException({
+        ...errorBody(
+          'google_link_required',
+          'Já existe uma conta com este e-mail. Entre com a sua senha para a ligar à Google.',
+        ),
+        email: user.email,
+        link_token: await this.googleLink.create({ userId: user.id, email }),
+      });
     }
 
     if (created) {
@@ -180,35 +223,6 @@ export class UsersService {
     const tokens = await this.authTokens.issue(user.id);
 
     return { ...tokens, user, created };
-  }
-
-  /**
-   * Quem registou esta conta com senha nunca provou que o e-mail era seu, e a
-   * Google acabou de provar que é de quem está a entrar. Pode ter sido outra
-   * pessoa a registá-la antes do dono do e-mail, para depois entrar com a
-   * senha que escolheu. Por isso essa senha e as sessões abertas deixam de
-   * servir: o dono entra pela Google, ou define senha nova com "Esqueceu-se
-   * da senha?". Tudo numa transação: se falhar a meio, a conta continua por
-   * confirmar e a próxima tentativa volta a fazer tudo.
-   */
-  private async claimUnverifiedAccount(userId: string) {
-    const password = await unusablePasswordHash();
-    const [user] = await this.prismaService.$transaction([
-      this.prismaService.user.update({
-        where: { id: userId },
-        data: { email_verified_at: new Date(), password },
-        omit: { password: true },
-      }),
-      // O mesmo que AuthTokensService.revokeAll, mas na mesma transação
-      this.prismaService.refreshToken.updateMany({
-        where: { userId, isRevoked: false },
-        data: { isRevoked: true },
-      }),
-    ]);
-    this.logger.log(
-      `Conta ${userId} confirmada pela Google: a senha antiga e as sessões abertas deixaram de servir`,
-    );
-    return user;
   }
 
   async refreshSession(refreshToken: string) {

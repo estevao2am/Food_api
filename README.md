@@ -47,7 +47,6 @@ STRIPE_SECRET_KEY=sk_test_...
 STRIPE_WEBHOOK_SECRET=whsec_...
 FRONTEND_URL=http://localhost:3000
 PLATFORM_FEE_PERCENT=5
-DELIVERY_FEE_CENTS=399
 ```
 
 3. Generate Prisma client
@@ -153,7 +152,7 @@ Store accounts are created with Accounts v2 (`/v2/core/accounts`; Stripe rejects
 
 Withdrawals are serialized per store with a Postgres advisory lock, so two requests can't spend the same balance. Connected accounts use a manual payout schedule (Balance Settings API), so sales stay in the seller's Stripe balance until they withdraw from the wallet. It's set when the account is created and checked again before every wallet read or payout. Stripe requires manual balances to be paid out within 90 days (Portugal). Withdrawals go to a bank account (IBAN); Stripe doesn't pay out to MB WAY.
 
-The store must complete Stripe onboarding and enable both charges and payouts before checkout payments or withdrawals can succeed. Configure `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, and `FRONTEND_URL` for the real deployment. `PLATFORM_FEE_PERCENT` defaults to `5`; `DELIVERY_FEE_CENTS` defaults to `399` (€3.99). Apply Prisma migrations before deploying the API.
+The store must complete Stripe onboarding and enable both charges and payouts before checkout payments or withdrawals can succeed. Configure `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, and `FRONTEND_URL` for the real deployment. `PLATFORM_FEE_PERCENT` defaults to `5`. Shipping fees depend on the order's package size and route (mainland or islands); the rate table is in `src/order/shipping.ts`. Apply Prisma migrations before deploying the API.
 
 Payment methods (card, MB WAY…) are turned on in the Stripe Dashboard. Avoid methods that take days to confirm (e.g. Multibanco) unless you raise `ORDER_PAYMENT_TIMEOUT_MINUTES`.
 

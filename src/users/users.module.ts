@@ -6,6 +6,7 @@ import { UsersController } from './users.controller';
 import { UsersService } from './users.service';
 import { AuthTokensService } from './auth-tokens.service';
 import { GoogleAuthService } from './google-auth.service';
+import { GoogleLinkService } from './google-link.service';
 import { MailModule } from 'src/config/mail/mail.module';
 import { VerificationModule } from '../verification/verification.module';
 
@@ -43,6 +44,11 @@ export function requireStrongSecret(secret: string | undefined): string {
     }),
   ],
   controllers: [UsersController],
-  providers: [UsersService, AuthTokensService, GoogleAuthService],
+  providers: [
+    UsersService,
+    AuthTokensService,
+    GoogleAuthService,
+    GoogleLinkService,
+  ],
 })
 export class UsersModule {}

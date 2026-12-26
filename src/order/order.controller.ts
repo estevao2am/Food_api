@@ -21,6 +21,7 @@ import {
   CheckoutDto,
   ListOrdersQueryDto,
   ReviewOrderDto,
+  ShippingQuoteQueryDto,
   UpdateOrderStatusDto,
 } from './dto/order';
 
@@ -49,9 +50,24 @@ export class OrderController {
     return this.cartService.getMyCart(user.sub);
   }
 
+  // Os portes mais baixos (pequeno, no continente): o "envio desde" das lojas.
+  // Os de cada encomenda dependem do tamanho e da rota: ver shipping-quote.
   @Get('shipping-fee')
   getShippingFee() {
-    return { delivery_fee: this.cartService.deliveryFee() };
+    return { delivery_fee: this.cartService.lowestDeliveryFee() };
+  }
+
+  // Os portes do carrinho desta loja para este código postal (ver order/shipping.ts)
+  @Get('shipping-quote')
+  async getShippingQuote(
+    @CurrentUser() user: { sub: string },
+    @Query() query: ShippingQuoteQueryDto,
+  ) {
+    return this.cartService.shippingQuote(
+      user.sub,
+      query.store_id,
+      query.postal_code,
+    );
   }
 
   @Delete('cart')

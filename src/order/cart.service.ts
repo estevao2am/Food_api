@@ -8,6 +8,7 @@ import { ConfigService } from '@nestjs/config';
 import {
   DeliveryMode,
   OrderStatus,
+  PackageSize,
   PaymentMethod,
   Prisma,
   Product,
@@ -25,6 +26,7 @@ import {
 } from '../promotion/promotion-price';
 import { CheckoutDto } from './dto/order';
 import { newPickupCode } from './pickup-code';
+import { LOWEST_SHIPPING_FEE, postalCodeIn, quoteShipping } from './shipping';
 import {
   orderInclude,
   recalculateOrderTotals,
@@ -173,13 +175,25 @@ export class CartService {
   async checkout(userId: string, data: CheckoutDto) {
     const shipping = data.delivery_mode === DeliveryMode.SHIPPING;
     const online = data.payment_method === PaymentMethod.ONLINE;
-    const deliveryFee = shipping ? this.deliveryFeeCents() : 0;
 
     if (!online && shipping) {
       throw new BadRequestException(
         errorBody(
           'at_store_requires_pickup',
           'Pagar na loja só é possível no levantamento.',
+        ),
+      );
+    }
+
+    // O código postal decide a rota e os portes (ver order/shipping.ts)
+    const postalCode = shipping
+      ? (data.delivery_postal_code ?? postalCodeIn(data.delivery_address))
+      : null;
+    if (shipping && !postalCode) {
+      throw new BadRequestException(
+        errorBody(
+          'postal_code_required',
+          'Indique o código postal da morada de entrega (ex.: 1000-001).',
         ),
       );
     }
@@ -203,7 +217,13 @@ export class CartService {
           include: {
             items: {
               include: {
-                product: { select: { name: true, available_days: true } },
+                product: {
+                  select: {
+                    name: true,
+                    available_days: true,
+                    package_size: true,
+                  },
+                },
               },
             },
           },
@@ -215,7 +235,12 @@ export class CartService {
         );
       }
 
-      await this.assertStoreTakesOrder(tx, data);
+      const store = await this.assertStoreTakesOrder(tx, data);
+
+      // Envio: os portes calculam-se aqui outra vez (nunca os do cliente)
+      const delivery = postalCode
+        ? this.shippingFor(store, postalCode, orderStore.items, data)
+        : null;
 
       // Pratos do dia: têm de se servir no dia do levantamento (marcado, ou hoje)
       const servedAt =
@@ -249,6 +274,7 @@ export class CartService {
       const status = online
         ? OrderStatus.AWAITING_PAYMENT
         : OrderStatus.PENDING;
+      const deliveryFee = delivery?.fee ?? 0;
       const total = orderStore.subtotal + deliveryFee;
 
       const order = await tx.order.create({
@@ -265,6 +291,8 @@ export class CartService {
           delivery_latitude: shipping ? data.delivery_latitude : null,
           delivery_longitude: shipping ? data.delivery_longitude : null,
           delivery_instructions: data.delivery_instructions?.trim() || null,
+          shipping_carrier: delivery?.carrier ?? null,
+          package_size: delivery?.packageSize ?? null,
           payment_expires_at: online
             ? new Date(Date.now() + this.paymentTimeoutMinutes() * 60_000)
             : null,
@@ -286,8 +314,54 @@ export class CartService {
     });
   }
 
-  deliveryFee() {
-    return this.deliveryFeeCents();
+  /** Os portes mais baixos (pequeno, no continente): o "envio desde" das lojas. */
+  lowestDeliveryFee() {
+    return LOWEST_SHIPPING_FEE;
+  }
+
+  /**
+   * Os portes do que este cliente tem no carrinho desta loja, para este
+   * código postal: o preço, o tamanho da encomenda e as transportadoras que
+   * fazem a rota. O checkout calcula igual (ver shippingFor).
+   */
+  async shippingQuote(userId: string, storeId: string, postalCode: string) {
+    const store = await this.prismaService.store.findUnique({
+      where: { id: storeId, deleted_at: null },
+      select: { address: true, category: true, shipping_carriers: true },
+    });
+    if (!store) {
+      throw new NotFoundException(
+        errorBody('store_not_found', 'Loja não encontrada.'),
+      );
+    }
+    if (isRestaurantCategory(store.category)) {
+      throw new BadRequestException(
+        errorBody(
+          'shipping_not_available',
+          'Este restaurante só tem pedidos para levantar.',
+        ),
+      );
+    }
+
+    const items = await this.prismaService.orderItem.findMany({
+      where: {
+        order_store: {
+          store_id: storeId,
+          order: { user_id: userId, status: OrderStatus.CART },
+        },
+      },
+      select: { quantity: true, product: { select: { package_size: true } } },
+    });
+
+    return quoteShipping({
+      storeAddress: store.address,
+      storeCarriers: store.shipping_carriers,
+      postalCode,
+      items: items.map((item) => ({
+        package_size: item.product.package_size,
+        quantity: item.quantity,
+      })),
+    });
   }
 
   // ============================================
@@ -404,6 +478,7 @@ export class CartService {
    * encerramentos e sem estar fechada até reabrir. Uma hora de levantamento
    * marcada tem de ser no futuro e dentro do horário. Os restaurantes só
    * fazem pedidos para levantar (a comida não vai por transportadora).
+   * Devolve a morada e as transportadoras da loja (para os portes).
    */
   private async assertStoreTakesOrder(
     tx: Prisma.TransactionClient,
@@ -417,6 +492,8 @@ export class CartService {
         closures: true,
         paused_until: true,
         temporarily_closed: true,
+        address: true,
+        shipping_carriers: true,
       },
     });
     if (!store) {
@@ -464,6 +541,8 @@ export class CartService {
         );
       }
     }
+
+    return store;
   }
 
   private paymentTimeoutMinutes() {
@@ -473,11 +552,54 @@ export class CartService {
     );
   }
 
-  private deliveryFeeCents() {
-    const fee = Number(this.configService.get('DELIVERY_FEE_CENTS') ?? 399);
-    if (!Number.isSafeInteger(fee) || fee < 0) {
-      throw new Error('DELIVERY_FEE_CENTS tem de ser um inteiro não negativo.');
+  /**
+   * Os portes do pedido no checkout: a transportadora tem de fazer a rota e,
+   * se o cliente mandou os portes que viu, têm de ser os mesmos.
+   */
+  private shippingFor(
+    store: { address: string | null; shipping_carriers: string[] },
+    postalCode: string,
+    items: { quantity: number; product: { package_size: PackageSize } }[],
+    data: CheckoutDto,
+  ) {
+    const quote = quoteShipping({
+      storeAddress: store.address,
+      storeCarriers: store.shipping_carriers,
+      postalCode,
+      items: items.map((item) => ({
+        package_size: item.product.package_size,
+        quantity: item.quantity,
+      })),
+    });
+
+    const carrier = data.shipping_carrier ?? quote.carriers[0];
+    if (!carrier || !quote.carriers.includes(carrier)) {
+      throw new BadRequestException(
+        errorBody(
+          'carrier_unavailable',
+          quote.carriers.length
+            ? 'Esta transportadora não faz esta entrega. Escolha outra.'
+            : 'Esta loja não envia para esta morada.',
+        ),
+      );
     }
-    return fee;
+
+    if (
+      data.expected_delivery_fee !== undefined &&
+      data.expected_delivery_fee !== quote.delivery_fee
+    ) {
+      throw new ConflictException(
+        errorBody(
+          'shipping_changed',
+          'Os portes mudaram. Reveja o valor antes de continuar.',
+        ),
+      );
+    }
+
+    return {
+      fee: quote.delivery_fee,
+      carrier,
+      packageSize: quote.package_size,
+    };
   }
 }

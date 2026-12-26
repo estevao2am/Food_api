@@ -68,6 +68,15 @@ export class LoginUserDto {
   @IsNotEmpty()
   @IsString()
   password!: string;
+
+  /**
+   * A prova da Google (o `link_token` do 409 `google_link_required` de
+   * POST /users/google): com a senha certa, liga a conta à Google.
+   */
+  @IsOptional()
+  @IsString()
+  @MaxLength(2048)
+  google_link_token?: string;
 }
 
 export class RefreshTokenDto {

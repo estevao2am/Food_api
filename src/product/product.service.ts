@@ -109,6 +109,8 @@ export class ProductService {
         serves: data.serves ?? null,
         available_days: normalizeDays(data.available_days ?? []),
         is_specialty: data.is_specialty ?? false,
+        // Sem escolha, fica o da base de dados (pequeno)
+        package_size: data.package_size,
         store_id: store.id,
         category_id: category.id,
       },

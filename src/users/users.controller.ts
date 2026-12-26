@@ -53,6 +53,8 @@ export class UsersController {
   /**
    * Entra (ou cria conta) com Google: recebe o código que a Google deu à web,
    * troca-o na Google e devolve os mesmos tokens do login, mais `created`.
+   * Se o e-mail já tem conta com senha, ainda não ligada à Google: 409
+   * `google_link_required` com `email` e `link_token` (ver loginWithGoogle).
    */
   @Post('/google')
   @HttpCode(200)

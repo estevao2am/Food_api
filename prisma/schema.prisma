@@ -409,6 +409,10 @@ model Product {
   // Promoções (a que está a decorrer muda o preço cobrado)
   promotions Promotion[]
 
+  // Envio: o tamanho da caixa onde cabe uma unidade (decide os portes; ver
+  // src/order/shipping.ts). A loja escolhe-o; por omissão, pequeno
+  package_size PackageSize @default(SMALL)
+
   created_at DateTime @default(now())
   updated_at DateTime @updatedAt
 
@@ -494,6 +498,13 @@ model Order {
   delivery_latitude     Float?
   delivery_longitude    Float?
   delivery_instructions String?
+
+  // Envio (no levantamento ficam a null): a transportadora escolhida ("dhl",
+  // "ctt", "dpd"), o tamanho da encomenda que decidiu os portes e o nº de
+  // seguimento que a loja escreve ao marcar como enviado
+  shipping_carrier String?
+  package_size     PackageSize?
+  tracking_number  String?      @db.VarChar(40)
 
   // Pagamento online: passado este prazo sem pagar, o pedido é cancelado e o stock volta
   payment_expires_at DateTime?
@@ -719,6 +730,13 @@ enum OrderStatus {
 enum DeliveryMode {
   SHIPPING // envio para a morada do cliente
   PICKUP // o cliente levanta na loja
+}
+
+// Tamanho da caixa de envio (os portes dependem dele e da rota)
+enum PackageSize {
+  SMALL // até 2 kg (ex.: cosmética, especiarias, bijutaria)
+  MEDIUM // até 5 kg (ex.: roupa, garrafas)
+  LARGE // até 10 kg (ex.: sacos de farinha, conjuntos grandes)
 }
 
 enum PaymentMethod {
